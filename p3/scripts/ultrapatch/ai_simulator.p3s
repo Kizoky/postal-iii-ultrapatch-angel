@@ -1,0 +1,41 @@
+// Default behavior for Simulators (segways)
+// Target is always the driver (although this might change in the future, something like Object:Driver)
+
+// By default Segways don't travel with the Player when a mission ends with p3_end_mission (on purpose)
+// If you want to make sure it travels with the Player set `ea_transition` to 1 inside the Segway
+behavior
+{
+	name bh_simulator
+	States
+	{
+		st_init
+		{
+			Group Neutral
+			Patterns
+			{
+				pt_default
+				{
+					actions
+					{
+						// Init
+					}
+				}
+			}
+		}
+		
+		st_start
+		{
+			Group Neutral
+			Patterns
+			{
+				pt_default
+				{
+					actions
+					{
+						// Start
+					}
+				}
+			}
+		}
+	}
+}
