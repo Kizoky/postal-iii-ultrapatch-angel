@@ -161,6 +161,15 @@ CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 - Add dummy `p3.dll` that patches/injects nothing
 - Added Catharsis Reborn-style FPS camera (p3_ultrapatch_cam_fps_hl2style 0)
 - Fix NPCs with Shotguns snipe-ragdolling Players, they now have to be very close to ragdoll the Player
+- Fixed Human Shield automatically dying after level transition
+- Fixed Motorhead not being able to climb back to Player's shoulders after level transition
+- Fixed Motorhead not staying on Dude's shoulders after level transition
+- Fixed Human Shield being knocked out not forcing the Player to exit out from Hostage state
+- Fixed game crashing when entering segway with a Human Shield
+- Fixed game crashing when Hostage dies when under fire
+- Fixed various issues with how unsafe Hostage was handled in game's code which resulted in mysterious crashes
+- Fixed Segways not properly checking if Player was able to drive them (sometimes it resulted in a false pass which crashed the game)
+- Fixed several animation bugs with Motorhead when it was on Player's shoulders
 
 
 ## v1.3.0 (v0.4)
