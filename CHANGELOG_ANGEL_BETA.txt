@@ -103,6 +103,62 @@ CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 - Fixed several AngelScript function and method declarations using incorrect parameters
 - Fixed several AngelScript functions being crashaholic
 - Game DLLs (server, client) now use v143 (VS2022) compiler
+- Made WebM versions of all the intro videos and restored the RWS intro video
+- Switched deagle on table back to a colt on the main menu map
+- Updated Gascan FPS model/anims
+- `wj_prop_fsmitem`'s `type` key definition is now applied on spawn when it is or over 11
+- `prop_p3_fsmitem`'s type will now return 0 (generic) if it is or higher than 11 (since `wj_prop_fsmitem` is derived from this entity)
+- Fixed Weapons missing some Hammer P3S key/input values (behavior, manner, faction, start, init, InputSetFSMState, InputSetAttribute, InputChangeAttribute, InputSetHabitatID, InputSetFSMTarget)
+- Added `wj_debug_write_p3s`, writes P3S attribute to an index (`wj_debug_write_p3s <index> <attribute> <value> <opt:min> <opt:max>`)
+- Added `wj_debug_remove_p3s`, removes P3S attribute from an index (`wj_debug_remove_p3s <index> <attribute>`)
+- Fixed AngelScript infinitely recursive script functions freezing the game
+- Fixed AngelScript delayed executions behaving weirdly sometimes
+- Added Inventory Item hud hints (behaves like if the Player picked up ammo or weapon), manifest: `hudHint <0>/<1>`
+- Added Inventory Item pickup sound, manifest: `pickupSound <0>/<1>`; `customPickupSound <Generic.PickUp>`
+- Disabled dynamic lights in ultrapatch.cfg as it only caused stutters
+- Make NPCs more aggressive when shooting (military new behavior only)
+- Fixed garbage string/crash when trying to select difficulties on New Game
+- NPC Makers now have working P3S pointer, by default they'll use `bh_npcmaker` but can be overridden in Hammer or via scripts (check out `ai_npcmaker.p3s` for more info)
+- `WhackJob` difficulty no longer forces every NPC to be hostile to Players
+- Fixed difficulty system being buggy with open world maps or mods (no longer multiplies the spawn values over and over again)
+- `Masochist` or higher difficulty now grant NPCs random weapons (experimental, some NPC models are buggy with this)
+- `They All Know` or `Demon From Above` will now force every NPC (including animals and escorts) to be hostile to the Player (experimental, this breaks escort missions currently)
+- Added some commented out ShowMessage lines for the express purpose of giving people a way to check if the script is running if the doors aren't opening on PW
+- Fixed burn overlay not transferring over to ragdolls if NPC was killed while they were on fire
+- Fixed Ballistic controller not using held NPC's own absolute origin (used VPhysics origin which was buggy)
+- Fixed Motorhead and Cats not being restored properly (includes attached Grenade inside cats) after save/load or level transition
+- Motorhead is now always invulnerable, except on mlg and mli
+- NPCs in NextBot mode will now attempt to get to their target as close as possible within their allowed boundaries (area groups, prohibited areas, disabled nav meshes, etc..)
+- NPCs in NextBot mode are now more aggressive to retrying failed routes in their pathfinding
+- Fixed Human NPCs having a crouch and stand up seizure everytime they shoot
+- Fixed Human NPCs mistakenly thinking their melee weapon is a ranged weapon
+- Added HD Body Texture Addon (adds 2K texture for Dude's coat model)
+- Added up-to-date .ain files
+- Updated soundcache, these should fix static problems players have reported
+- Fixed a crash during cutscene end (Bink+WebM) on certain hardware, always occurred before the game switched to next level
+- Fixed a crash when sometimes a ragdoll is created with invalid bone poses
+- Fixed a softlock when Player gets snatched by a cat and then the Player gets ragdolled after, which results in controls freeze
+- Fixed NPCs not moving on maps with zero nodes (cm and mlg legit have no nodes)
+- Fixed ai node graph not regenerating if map version (amount of time the map has been saved and recompiled) differs
+- Added visible crosshair for Fart gun and Shopvac (Fart gun is non-lethal, Shopvac is lethal)
+- Non-lethal throwables (Teargas, Motorhead) now draw blue trajectory with stripe pattern when aiming with them
+- NPCs now see Segways as potential movement blocker
+- All the vehicle check functions (from base HL2) in the game now also use Postal 3's Simulator (can be checked if actors are in segways, player is in the segway, spawn items only if player is in segway, etc...)
+- Removed `roam_` level transition hardcoded restriction for Segways (modders still need to script transition behavior!)
+- Segways now have P3S pointers, and can be given unique P3S behavior (default: `bh_simulator` : F:`Simulator` : M:`Simulator` : Init:`st_init` : Start:`st_start`)
+- Segways can now transfer over level transitions if they have `ea_transition` p3s attribute
+- Fixed level transitions ignoring Players if they were riding Segways
+- Fixed several pause animation bugs (FPS kicking is still not fixed)
+- Fixed any kind of Glow render crashing the game
+- Fixed model flexes crashing the game
+- Fixed Segways not snapping onto landmark positions properly, this also fixes being stuck in a level change loop
+- Postal3Script: Segways now have `OnEnterVehicle` and `OnExitVehicle` P3S events, they do not set drivers as their targets anymore (check for callers instead)
+- Postal3Script: Segways now have `ImASegway` P3S attribute
+- AngelScript: `bool CP3SObj::IsVehicle()` is now functional for Segways
+- Script: Added `ea_transition_force` to always force Segways to transfer over to the next level
+- Script: NPCs riding Segways with `ea_transition` will now transfer over their Segways too automatically
+- Script: Fixed Segways not transferring over on roam maps
+- Add dummy `p3.dll` that patches/injects nothing
 
 
 
