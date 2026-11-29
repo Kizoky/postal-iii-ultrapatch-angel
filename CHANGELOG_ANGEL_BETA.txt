@@ -159,7 +159,8 @@ CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 - Script: NPCs riding Segways with `ea_transition` will now transfer over their Segways too automatically
 - Script: Fixed Segways not transferring over on roam maps
 - Add dummy `p3.dll` that patches/injects nothing
-
+- Added Catharsis Reborn-style FPS camera (p3_ultrapatch_cam_fps_hl2style 0)
+- Fix NPCs with Shotguns snipe-ragdolling Players, they now have to be very close to ragdoll the Player
 
 
 ## v1.3.0 (v0.4)
