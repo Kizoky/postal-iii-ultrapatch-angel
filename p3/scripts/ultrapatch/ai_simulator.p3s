@@ -1,13 +1,44 @@
 // Default behavior for Simulators (segways)
-// Target is always the driver (although this might change in the future, something like Object:Driver)
-
-// By default Segways don't travel with the Player when a mission ends with p3_end_mission (on purpose)
-// If you want to make sure it travels with the Player set `ea_transition` to 1 inside the Segway
+// Note: make sure to inherit from this behavior to prevent transition bugs
 behavior
 {
 	name bh_simulator
+	Events
+	{
+		OnExitVehicle 			"ExecutePattern st_logic.xpt_exitsim"
+		OnEnterVehicle			"ExecutePattern st_logic.xpt_entersim"
+		
+		// ea_transition entities always call this
+		//OnInsideTransition 	""
+		//OnOutsideTransition 	""
+	}
 	States
 	{
+		st_logic
+		{
+			Group Neutral
+			Patterns
+			{
+				// caller is the new driver
+				xpt_entersim
+				{
+					actions
+					{
+						AngelScript "Object:self CSegway OnEnterVehicle"
+					}
+				}
+				
+				// caller was the driver
+				xpt_exitsim
+				{
+					actions
+					{
+						AngelScript "Object:self CSegway OnExitVehicle"
+					}
+				}
+			}
+		}
+		
 		st_init
 		{
 			Group Neutral
