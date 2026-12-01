@@ -18,7 +18,12 @@ class CMotorheadGodMode : IPostal3Script
 		string map = gpGlobals.mapname;
 		map.toLower();
 		
-		if (map == "mlg" || map == "mli")
+		// Motorhead can now transfer with the Player, so make him invulnerable always
+		if (map != "mlg" && map != "mli")
+		{
+			self.SetAttr("ea_invulnerable", 1);
+		}
+		else
 		{
 			self.RemoveAttr("ea_invulnerable");
 		}
@@ -40,5 +45,21 @@ class CMotorhead : IPostal3Script
 	void OnFSMStart()
 	{
 		// ...
+	}
+	
+	void OnOutOfWorldTransition()
+	{
+		if (@self == @null)
+			return;
+			
+		CP3SObj@ player = self.GetMyOwner();
+		if (@player == @null)
+		{
+			//Warning("Motorhead without owner flying outside the map, brace for crashing...\n");
+			return;
+		}
+		
+		//Warning("Motorhead outside the world (suppressed by save/restore) teleported to player\n");
+		Teleport(self.GetBaseEntity(), player.GetBaseEntity().GetAbsOrigin());
 	}
 }

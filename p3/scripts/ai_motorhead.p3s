@@ -27,6 +27,20 @@ behavior
 {
 	name bh_motorhead
    // inherited bh_animal
+    events
+    {
+        OnTimer_tUpdateET "ExecutePattern st_ai.pt_Update"
+        OnVisible "ExecutePattern st_ai.pt_FilterVisEntity"
+        OnTimer_tCanFuckAgain "SetAttr can_fuck 1"
+        OnTimer_tUnlockTarget "RemoveAttr TargetLocked"
+        OnTimer_tCheckLaserDot "ExecutePattern st_OnLaserDot.xpt_check"
+   //     OnFire_LaserDotDetected "ExecutePattern st_OnLaserDot.xpt_check"
+        OnAE_LaserpenOn "ExecutePattern st_OnLaserDot.xpt_on"
+        OnAE_LaserpenOff "ExecutePattern st_OnLaserDot.xpt_off"
+        OnAE_Whistle "Pattern st_follow.pt_force_follow"
+		
+		OnOutOfWorldTransition	"AngelScript Object:self CMotorhead OnOutOfWorldTransition"
+    }
 	states
 	{	
 		st_init
@@ -49,6 +63,9 @@ behavior
                         SetAttr "can_fuck 1"
                         SetAttr "forced_mount 0"
                         SetAttr "ea_flamedmg_absorb 100"
+						
+						SetAttr "ea_transition 1"
+						SetAttr "ea_transition_oob 1"
 					}
 				}
 			}
@@ -92,9 +109,9 @@ behavior
 				pt_default
 				{
 					actions 
-					{
+					{   
 						AttributeProgressBar "MotorheadHealthPanel,show,ea_health"
-                        
+						
                         SetAttr "want_explore 0"
                         SetAttr "want_mount 0"
                         
@@ -115,6 +132,7 @@ behavior
 				{
 					actions 
 					{
+						AttributeProgressBar "MotorheadHealthPanel,show,ea_health"
                     }
                 }
             }
@@ -129,6 +147,7 @@ behavior
 				{
 					actions 
 					{
+						AttributeProgressBar "MotorheadHealthPanel,hide,ea_health"
                         SetAttr "want_mount 0"
                         Freemovement false
                         //Wait 10
@@ -590,6 +609,8 @@ behavior
 				{
 					actions 
 					{
+						AttributeProgressBar "MotorheadHealthPanel,show,ea_health"
+						
                         SetAttr "UnderLaserControl 0"
                         SetAttr "want_explore 0"
                         SetAttr "want_mount 0"
@@ -1264,17 +1285,4 @@ behavior
             }
         }
 	}
-    
-    events
-    {
-        OnTimer_tUpdateET "ExecutePattern st_ai.pt_Update"
-        OnVisible "ExecutePattern st_ai.pt_FilterVisEntity"
-        OnTimer_tCanFuckAgain "SetAttr can_fuck 1"
-        OnTimer_tUnlockTarget "RemoveAttr TargetLocked"
-        OnTimer_tCheckLaserDot "ExecutePattern st_OnLaserDot.xpt_check"
-   //     OnFire_LaserDotDetected "ExecutePattern st_OnLaserDot.xpt_check"
-        OnAE_LaserpenOn "ExecutePattern st_OnLaserDot.xpt_on"
-        OnAE_LaserpenOff "ExecutePattern st_OnLaserDot.xpt_off"
-        OnAE_Whistle "Pattern st_follow.pt_force_follow"
-    }
 }
