@@ -1,0 +1,8 @@
+"VertexLitGeneric"
+{
+	"$basetexture" "models/Furniture/File_cabinet_01_2007"
+        "$bumpmap" "models/Furniture/File_cabinet_01_normal_2007"
+	"$envmap" "env_cubemap"
+	"$normalmapalphaenvmapmask" 1
+       
+}
