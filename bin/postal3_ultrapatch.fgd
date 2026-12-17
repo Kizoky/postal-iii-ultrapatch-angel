@@ -72,29 +72,84 @@
 [
 ]
 
-@PointClass base(prop_p3_fsmitem,Parentname) studioprop() = wj_prop_fsmitem : "Interactable Prop"
+// Put these things first so we don't have to scroll way down
+@BaseClass = AngelItem
 [
-	FSMBehavior(string): "FSM behavior" : "bh_prop_" : ""
-	StartState(string) : "Start state" : "prop_start" : ""
-	InitState(string) : "Init state" : "prop_init" : ""
+	inv_item(prefab) : "INVENTORY ITEM =>=>=>=>" : "0" = 
+	[
+		0 : "NONE" = []
+		1 : "Pizza" = 
+		[
+			model:"models/small_things/pizza_01.mdl"
+			TransformItem:"angel::pizza"
+		]
+		2 : "Salad" = 
+		[
+			model:"models/small_things/salad.mdl"
+			TransformItem:"angel::salad"
+		]
+		3 : "Joint" = 
+		[
+			model:"models/small_things/joint.mdl"
+			TransformItem:"angel::joint"
+		]
+		4 : "Medkit" = 
+		[
+			model:"models/small_things/medkit.mdl"
+			TransformItem:"angel::medkit"
+		]
+		5 : "Oxycodone" = 
+		[
+			model:"models/small_things/oxycodone.mdl"
+			TransformItem:"angel::oxycodone"
+		]
+		6 : "Meth" = 
+		[
+			model:"models/small_things/meth.mdl"
+			TransformItem:"angel::meth"
+		]
+	]
+	
+	int_prop(prefab) : "INTERACTABLE PROP =>=>=>=>" : "0" = 
+	[
+		0 : "NONE" = []
+		1 : "Aidkit Box" = 
+		[
+			TransformItem:"" // 'tis not an inventory item
+			model:"models/furniture/first_aid_box_01_dynamic.mdl"
+			Faction:"Interactable"
+			FSMBehavior:"bh_prop_aidkit"
+			InitState:"prop_default"
+			StartState:"prop_default"
+			spawnflags:"1547"
+			disableshadows:"1"
+		]
+	]
+
+	TransformItem(string): "Inventory Item Manifest" : "" : "Prop will become an inventory item according to p3_ultrapatch_inventory.txt (or from addons). Some properties will be overridden by the manifest."
+	
+	FSMBehavior(string): "FSM behavior" : "" : ""
+	StartState(string) : "Start state" : "" : ""
+	InitState(string) : "Init state" : "" : ""
 	Manner(string) : "Manner" : "" : "" 
-	Faction(string) : "Faction" : "Interactable" : ""
+	Faction(string) : "Faction" : "" : ""
 	input SetFSMTarget(string) : "Set FSM Target to NPC"
 	input SetState(string) : ""
 	input SetAttribute(string) : ""
 	input ChangeAttribute(string) : ""
+	
+	input EnableItem(void) : "Enables and unhides the item."
+	input DisableItem(void) : "Disables and hides the item."	
 	
 	StartDisabled(choices) : "Start Disabled" : 0 : "Item visibility/interactivity with the world" =
 	[
 		0 : "No (Item visible/interactable on Spawn)"
 		1 : "Yes (Item invisible/non-interactable on Spawn)"
 	]
-	
-	TransformItem(string): "Inventory Item Manifest" : "" : "Prop will become an inventory item according to p3_ultrapatch_inventory.txt (or from addons). Some properties will be overridden by the manifest."
-	
-	input EnableItem(void) : "Enable Item"
-	input DisableItem(void) : "Disable Item"
-	
+]
+
+@PointClass base(AngelItem,prop_p3_fsmitem,Parentname) studioprop() = wj_prop_fsmitem : "Interactable Prop"
+[
 	input EnableInteraction(void) : "Enable Interaction"
 	input DisableInteraction(void) : "Disable Interaction"
 	
