@@ -1,6 +1,48 @@
 Changelogs between hotfixes will appear here
 CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 
+## v1.3.0 (v0.6)
+
+- Updated one-handled FPS anims
+- Fixed Motorhead's entity being recreated everytime he was equipped and thrown away
+- Fixed Motorhead not travelling with the Player
+- Motorhead will now always travel with the Player regardless of distance
+- Postal3Script: Renamed `ea_no_suppress` to `ea_transition_oob` as this attribute only worked with ea_transition
+- Postal3Script: Added `OnOutOfWorldTransition` event for `ea_transition_oob` if entity was outside the world on level transition
+- AngelScript: `CP3SObj@ CP3SObj::GetMyOwner()` now works with Cats (as weapon only) and Motorhead (weapon or on ground)
+- Postal3Script: Added `!CheckAttr` P3S function (does what `CheckAttr` but in reverse, checking for non-existent attributes is now possible)
+- `p3_input_mode 2` (Free Camera) no longer moves the player around
+- Fixed 2007 file cabinet using retail textures
+- Fixed duplicate sounds playing (Fire, Reload, etc..) when under FPS mode
+- Fixed footstep sound not playing when jumping
+- `p3_ai_distance_clip` is now an archive cvar
+- Added docgen (Generates `as_docs_client/server.html` where `p3.exe` is)
+- Minor FPS tweaks to gasoline throw and sniper bolt anims
+- Updated FGD with inventory and interactable prefabs for `wj_prop_fsmitem`
+- Fixed a rare crash when aiming with a throwable (and again, and again, and again...)
+- Added `customTouch` inventory item setting, calls `OnTouch` p3s event instead of Player storing it in their inventory
+- Console will now warn about P3S attributes trying to exceed their minimum and maximum values
+- Postal3Script: `Object:MyOwner` when used inside inventory item will now get the owner properly
+- AngelScript: Added `void CBaseEntity::TakeDamage(CTakeDamageInfo&in dmgInfo)`
+- AngelScript: Added `void CP3Player::ViewPunch(QAngle angleOffset)`
+- AngelScript: Added `bool CP3Player::IsPlayingGesture(Activity act)`
+- AngelScript: Added `void CP3Player::RestartGesture(Activity act, bool addifmissing = true, bool autokill = true)`
+- AngelScript: Added `int CP3Player::FindGestureLayer(Activity act, bool bIgnoreKilledLayers = false)`
+- AngelScript: Added `void CP3Player::SetLayerBlendIn(int iLayer, float flBlendIn)`
+- AngelScript: Added `void CP3Player::SetLayerBlendOut(int iLayer, float flBlendOut)`
+- Inventory items that have `canBeZero` setting will now force Players to switch to an available inventory item if they hit zero quantity
+- AngelScript: Added `void vgui::HealthPanel::SetMonoColor(Color clr)`
+- AngelScript: Added `CWJProp@ CP3SObj::GetItemPtr()`
+- Postal3Script: Disabled `const` usage for the following functions: `Pattern`, `State`, `SetHintgroup`, `SetAreaGroup`, `TargetEntByName`, `(!)CheckAttr`, `RemoveAttr`, `ExecutePattern`
+- Fixed inventory items sometimes falling in the void after picking them up, causing them to get deleted
+- Added `ea_OnDrugs` for `p3_weapon_emptyhands`, randomizes the damage between 9000 and 27000
+- AngelScript: Added `bool CWJProp::m_bIsActiveItem`
+- AngelScript: Added `bool CWJProp::TransformItem(string&in ident, bool bRestore = false, bool bSwap = true)`
+- AngelScript: Added `void CWJProp::OnItemUse(bool bActiveItem, bool bConsume = true)`
+- Fixed weapon selectors sometimes being hidden immediately after scrolling through the weapon wheel
+- Increased special idle next duration from 10s to 30s
+- Dehardcoded special idle next duration: `p3_ultrapatch_player_idle_special`
+
 ## v1.3.0 (v0.5)
 
 - Fixed meta weapons (corpse, junk) creating shadows which caused glitchy shadows
