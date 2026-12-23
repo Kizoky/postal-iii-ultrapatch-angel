@@ -1,0 +1,1095 @@
+// FrankPatch (p3rawinput.dll) - input, crash, frame rate and visual fixes for Postal III Ultrapatch Angel.
+// Loaded by the engine as a server plugin through p3/addons/p3rawinput.vdf. Everything is patched in
+// memory after checking the code; unknown code is left alone. Settings: p3rawinput.ini.
+//
+// The P3RAW_* environment variables are only there for automated tests.
+#define WIN32_LEAN_AND_MEAN
+#include <stdlib.h>
+#include <math.h>
+#include <windows.h>
+#include <mmsystem.h>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <share.h>
+#include <intrin.h>
+#include <cstring>
+#include "virtual_cursor.h"
+
+static HMODULE g_self;
+static bool g_testOnly;   // tests: ignore the real mouse, count only injected events
+static char g_dir[MAX_PATH];
+static bool g_optRaw = true, g_optSkip = true, g_optLaa = true;
+
+static void Log(const char* fmt, ...) {
+    char path[MAX_PATH + 32], line[1024];
+    va_list a; va_start(a, fmt); _vsnprintf_s(line, _TRUNCATE, fmt, a); va_end(a);
+    _snprintf_s(path, _TRUNCATE, "%s\\p3rawinput.log", g_dir);
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "a") == 0 && f) { fprintf(f, "%s\n", line); fclose(f); }
+}
+
+// ---------------------------------------------------------------- raw input thread
+static std::atomic<uint32_t> g_rx{0}, g_ry{0}, g_events{0};
+static std::atomic<int> g_rawState{0};   // 0 starting, 1 running, -1 failed
+static HANDLE g_thread;
+
+static bool GameFocused() {
+    DWORD pid = 0;
+    HWND w = GetForegroundWindow();
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return pid == GetCurrentProcessId();
+}
+
+// While the player looks around, Windows is told not to generate the classic mouse
+// messages at all (RIDEV_NOLEGACY): their cost grows with the mouse polling rate and
+// was the cause of the lag. Buttons and wheel are then posted to the game from here.
+static std::atomic<bool> g_captured{false};   // set by the game thread
+static std::atomic<DWORD> g_lastCapture{0};
+static std::atomic<HWND> g_gameWnd{nullptr};
+static bool g_noLegacy = true, g_quiet = false;
+static WPARAM g_down;                         // MK_* of buttons we reported as pressed
+
+static bool WantQuiet() {
+    return g_noLegacy && g_captured && GetTickCount() - g_lastCapture < 250 && g_gameWnd && GameFocused();
+}
+
+static void PostButton(int i, bool down) {
+    static const UINT msg[5] = { WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONDOWN };
+    static const WPARAM mk[5] = { MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2 };
+    if (down) g_down |= mk[i]; else g_down &= ~mk[i];
+    HWND w = g_gameWnd; RECT rc = {}; GetClientRect(w, &rc);
+    WPARAM wp = g_down | (i >= 3 ? (WPARAM)(i - 2) << 16 : 0);
+    PostMessageA(w, msg[i] + (down ? 0 : 1), wp, MAKELPARAM(rc.right / 2, rc.bottom / 2));
+}
+
+static void OnButtons(const RAWMOUSE& m) {
+    bool swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    for (int i = 0; i < 5; ++i) {
+        int t = swap && i < 2 ? 1 - i : i;
+        if (m.usButtonFlags & (1 << (2 * i))) PostButton(t, true);
+        if (m.usButtonFlags & (2 << (2 * i))) PostButton(t, false);
+    }
+    if (m.usButtonFlags & RI_MOUSE_WHEEL) {
+        POINT p; GetCursorPos(&p);
+        PostMessageA(g_gameWnd, WM_MOUSEWHEEL, MAKEWPARAM(g_down, m.usButtonData), MAKELPARAM(p.x, p.y));
+    }
+}
+
+static void SetQuiet(HWND w, bool on) {
+    if (on == g_quiet) return;
+    RAWINPUTDEVICE d = { 1, 2, (DWORD)(RIDEV_INPUTSINK | (on ? RIDEV_NOLEGACY : 0)), w };
+    if (!RegisterRawInputDevices(&d, 1, sizeof d)) return;
+    g_quiet = on;
+    static const int vk[5] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+    static const WPARAM mk[5] = { MK_LBUTTON, MK_RBUTTON, MK_MBUTTON, MK_XBUTTON1, MK_XBUTTON2 };
+    bool swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    if (on) {                                   // take over buttons that are already held
+        g_down = 0;
+        for (int i = 0; i < 5; ++i) if (GetAsyncKeyState(vk[swap && i < 2 ? 1 - i : i]) < 0) g_down |= mk[i];
+    } else {                                    // no button may stay stuck
+        for (int i = 0; i < 5; ++i)
+            if ((g_down & mk[i]) && GetAsyncKeyState(vk[swap && i < 2 ? 1 - i : i]) >= 0) PostButton(i, false);
+        g_down = 0;
+    }
+}
+
+static void OnMouse(const RAWMOUSE& m) {
+    if (g_quiet && m.usButtonFlags) OnButtons(m);
+    static bool haveAbs = false; static LONG ax, ay;
+    LONG dx = m.lLastX, dy = m.lLastY;
+    if (m.usFlags & MOUSE_MOVE_ABSOLUTE) {   // tablets, remote desktop, VMs
+        bool v = (m.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+        LONG x = MulDiv(dx, GetSystemMetrics(v ? SM_CXVIRTUALSCREEN : SM_CXSCREEN), 65535);
+        LONG y = MulDiv(dy, GetSystemMetrics(v ? SM_CYVIRTUALSCREEN : SM_CYSCREEN), 65535);
+        dx = haveAbs ? x - ax : 0; dy = haveAbs ? y - ay : 0;
+        ax = x; ay = y; haveAbs = true;
+    }
+    if ((dx | dy) == 0) return;
+    g_rx += (uint32_t)dx; g_ry += (uint32_t)dy; ++g_events;
+}
+
+// Drains everything that has queued up with one system call. A 32-bit process on
+// 64-bit Windows gets the 64-bit header layout (24 bytes) from GetRawInputBuffer.
+static void DrainRaw() {
+    alignas(8) static BYTE buf[64 * 1024];
+    static const DWORD hdr = [] { BOOL w = FALSE; IsWow64Process(GetCurrentProcess(), &w); return w ? 24u : (DWORD)sizeof(RAWINPUTHEADER); }();
+    for (;;) {
+        UINT size = sizeof buf;
+        UINT n = GetRawInputBuffer((RAWINPUT*)buf, &size, sizeof(RAWINPUTHEADER));
+        if (n == 0 || n == (UINT)-1) return;
+        bool focused = GameFocused();
+        BYTE* p = buf;
+        for (UINT i = 0; i < n; ++i) {
+            auto h = (RAWINPUTHEADER*)p;
+            if (focused && h->dwType == RIM_TYPEMOUSE && !(g_testOnly && *(DWORD*)(p + 8))) OnMouse(*(RAWMOUSE*)(p + hdr));
+            p += (h->dwSize + 7) & ~7u;
+        }
+    }
+}
+
+static HANDLE g_stop, g_change;
+static bool g_batch = true;
+
+static DWORD WINAPI RawThread(void*) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    HWND w = CreateWindowExA(0, "STATIC", "p3rawinput", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    RAWINPUTDEVICE d = { 1, 2, RIDEV_INPUTSINK, w };
+    if (!w || !RegisterRawInputDevices(&d, 1, sizeof d)) {
+        Log("ERROR: raw input registration failed (%lu)", GetLastError());
+        if (w) DestroyWindow(w);
+        g_rawState = -1; return 1;
+    }
+    timeBeginPeriod(1);
+    g_rawState = 1;
+    // Sleeps until the mouse moves, then collects for ~1 ms at a time, so an
+    // 8000 Hz mouse costs the same as a 1000 Hz one.
+    HANDLE ev[2] = { g_stop, g_change };
+    while (MsgWaitForMultipleObjects(2, ev, FALSE, g_quiet ? 50 : INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0) {
+        DrainRaw();
+        SetQuiet(w, WantQuiet());
+        MSG m;
+        while (PeekMessageA(&m, nullptr, 0, WM_INPUT - 1, PM_REMOVE) ||
+               PeekMessageA(&m, nullptr, WM_INPUT + 1, 0xFFFFFFFF, PM_REMOVE)) DispatchMessageA(&m);
+        if (g_batch && WaitForSingleObject(g_stop, 1) == WAIT_OBJECT_0) break;
+    }
+    SetQuiet(w, false);
+    timeEndPeriod(1);
+    d.dwFlags = RIDEV_REMOVE; d.hwndTarget = nullptr;
+    RegisterRawInputDevices(&d, 1, sizeof d);
+    DestroyWindow(w);
+    return 0;
+}
+
+// ---------------------------------------------------------------- hooks
+typedef void(__fastcall* CursorSetFn)(void*, void*, int, int);
+typedef void(__fastcall* CursorGetFn)(void*, void*, int&, int&);
+typedef bool(__fastcall* VisibleFn)(void*, void*);
+typedef BOOL(WINAPI* PeekFn)(LPMSG, HWND, UINT, UINT, UINT);
+typedef void* (*FactoryFn)(const char*, int*);
+
+enum { kInputSet = 6, kInputGet = 7, kSurfaceIsCursorVisible = 51 };
+
+static void** g_inputVt; static void* g_surface;
+static CursorSetFn g_origSet; static CursorGetFn g_origGet; static PeekFn g_origPeek;
+static void** g_peekSlots[2];
+static bool g_hooked;
+static VirtualCursor g_cur;
+
+// Diagnostics (env P3RAW_MEASURE=1): one CSV line per frame while looking around.
+// P3RAW_PASSTHROUGH=1 keeps the original mouse path so both can be compared.
+static bool g_measure, g_pass, g_newPump;
+static LARGE_INTEGER g_qpf; static FILE* g_csv;
+static double g_prevFrame, g_pumpMs, g_pumpStart; static uint32_t g_prevRx, g_prevEv; static int g_delivered, g_msgs;
+
+static double Now() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return 1000.0 * t.QuadPart / g_qpf.QuadPart; }
+
+static void MeasureFrame() {
+    if (!g_measure || !g_newPump) return;
+    g_newPump = false;
+    if (!g_csv) {
+        char p[MAX_PATH + 32]; _snprintf_s(p, _TRUNCATE, "%s\\p3rawinput_frames.csv", g_dir);
+        g_csv = _fsopen(p, "w", _SH_DENYWR);   // readable while the game runs
+        if (!g_csv) { g_measure = false; return; }
+        setvbuf(g_csv, nullptr, _IOFBF, 1 << 16);
+    }
+    double t = Now(); uint32_t rx = g_rx, ev = g_events;
+    if (g_prevFrame > 0)
+        fprintf(g_csv, "%.3f,%.3f,%d,%u,%d,%.3f,%d\n", t, t - g_prevFrame, (int)(rx - g_prevRx), ev - g_prevEv, g_delivered, g_pumpMs, g_msgs);
+    static double flushed; if (t - flushed > 1000) { fflush(g_csv); flushed = t; }
+    g_prevFrame = t; g_prevRx = rx; g_prevEv = ev; g_delivered = 0; g_pumpMs = 0; g_msgs = 0;
+}
+
+static bool Inside(HMODULE m, const void* p);
+
+static bool CursorHidden() {
+    return !((VisibleFn)(*(void***)g_surface)[kSurfaceIsCursorVisible])(g_surface, nullptr);
+}
+
+static void __fastcall HookGet(void* self, void* edx, int& x, int& y) {
+    if (g_rawState != 1 || !CursorHidden()) {
+        g_cur.Release(); if (g_captured.exchange(false)) SetEvent(g_change); g_prevFrame = 0;
+        g_origGet(self, edx, x, y);
+        return;
+    }
+    MeasureFrame();
+    uint32_t rx = g_rx, ry = g_ry;
+    if (g_pass || !g_cur.synced) { g_origGet(self, edx, x, y); g_cur.Sync(x, y, rx, ry); if (g_pass) return; }
+    g_cur.Get(rx, ry, x, y);
+    g_lastCapture = GetTickCount();
+    if (!g_captured || !g_gameWnd) { g_gameWnd = GetActiveWindow(); g_captured = true; SetEvent(g_change); }
+}
+
+static void __fastcall HookSet(void* self, void* edx, int x, int y) {
+    if (g_cur.synced) {
+        RECT r = {}; HWND w = GetActiveWindow();
+        if (w) GetClientRect(w, &r);
+        int lx = g_cur.lastX;
+        bool recentre = g_cur.Set(x, y, r.right, r.bottom);
+        if (recentre) g_delivered += lx - x;
+        else if (!g_pass) return;
+    }
+    g_origSet(self, edx, x, y);
+}
+
+// Diagnostics (ini Profile=1): samples the main thread's stack, densely while a frame is
+// slow, and writes module+offset lists to p3rawinput_profile.txt.
+static bool g_ab;   // tests: P3RAW_AB=1 switches the frame rate fixes off and on every 0.5 s
+static bool AbOff() { return g_ab && (GetTickCount() / 500 & 1); }
+// Profile=2: frame times only, no stack samples
+static bool g_profile, g_timesOnly; static std::atomic<uint32_t> g_frameNo{0}; static std::atomic<double> g_frameT{0};
+struct FrameRec { double start, work; int ab, focus; }; static FrameRec g_ring[4096]; static std::atomic<uint32_t> g_ringN{0};
+static HANDLE g_mainThread; static DWORD g_stackBase; static HMODULE g_pumpMod;
+
+static void WriteSample(FILE* f, uint32_t frame, double at, double cost, const DWORD* st, int cnt) {
+    fprintf(f, "S %u %.1f", frame, at); (void)cost;
+    for (int i = 0, out = 0; i < cnt && out < 60; ++i) {           // st[0] is the instruction pointer
+        DWORD a = st[i]; MEMORY_BASIC_INFORMATION mi; HMODULE m = nullptr; char nm[MAX_PATH];
+        if (a < 0x10000 || !VirtualQuery((void*)a, &mi, sizeof mi) || mi.Type != MEM_IMAGE || !(mi.Protect & 0xE0) || a - (DWORD)mi.BaseAddress < 8) continue;
+        const BYTE* q = (const BYTE*)a;
+        if (i && !(q[-5] == 0xE8 || q[-2] == 0xFF || q[-3] == 0xFF || q[-6] == 0xFF)) continue;
+        m = (HMODULE)mi.AllocationBase; GetModuleFileNameA(m, nm, MAX_PATH); char* b = strrchr(nm, '\\');
+        fprintf(f, " %s+%lx", b ? b + 1 : nm, a - (DWORD)m); ++out;
+    }
+    fputc('\n', f);
+}
+
+// Only raw copies are made while the slow frame runs; everything slow happens after it ended.
+static DWORD WINAPI ProfileThread(void*) {
+    enum { kMax = 200, kWords = 1500 };
+    static DWORD st[kMax][kWords]; static int cnt[kMax]; static double at[kMax]; int have = 0; uint32_t cur = 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    char path[MAX_PATH + 32]; _snprintf_s(path, _TRUNCATE, "%s\\p3rawinput_profile.txt", g_dir);
+    FILE* f = _fsopen(path, "w", _SH_DENYWR); if (!f) return 0;
+    setvbuf(f, nullptr, _IOFBF, 1 << 20);
+    uint32_t last = 0; double flushed = 0;
+    timeBeginPeriod(1);
+    while (WaitForSingleObject(g_stop, 1) == WAIT_TIMEOUT) {
+        uint32_t n = g_frameNo; double t0 = g_frameT, t = Now();
+        if (n != cur || t - t0 < 15) {                              // the slow frame is over
+            for (int k = 0; k < have; ++k) WriteSample(f, cur, at[k], 0, st[k], cnt[k]);
+            have = 0; cur = n;
+        }
+        for (uint32_t e = g_ringN; last < e; ++last) { auto& r = g_ring[last & 4095]; fprintf(f, "F %u %.3f %.3f %d %d\n", last + 1, r.start, r.work, r.ab, r.focus); }
+        if (t - flushed > 2000 && t - t0 < 15) { fflush(f); flushed = t; }
+        if (g_timesOnly || !n || t - t0 < 15 || have >= kMax) continue;
+        CONTEXT c = {}; c.ContextFlags = CONTEXT_CONTROL; DWORD k = 0;
+        if (SuspendThread(g_mainThread) == (DWORD)-1) continue;      // no heap or file use until resumed
+        if (GetThreadContext(g_mainThread, &c) && c.Esp < g_stackBase) {
+            k = (g_stackBase - c.Esp) / 4; if (k > kWords - 1) k = kWords - 1;
+            for (DWORD i = 0; i < k; ++i) st[have][i + 1] = ((volatile DWORD*)c.Esp)[i];
+            st[have][0] = c.Eip; ++k;
+        }
+        ResumeThread(g_mainThread);
+        cnt[have] = (int)k; at[have++] = t - t0;
+    }
+    timeEndPeriod(1); fclose(f); return 0;
+}
+
+static void ProfilePump(void* ret) {
+    if (!g_mainThread) {
+        g_pumpMod = GetModuleHandleA("engine.dll");
+        g_stackBase = (DWORD)((NT_TIB*)NtCurrentTeb())->StackBase;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_mainThread, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        CloseHandle(CreateThread(nullptr, 0, ProfileThread, nullptr, 0, nullptr));
+    }
+    if (!Inside(g_pumpMod, ret)) return;
+    // The engine also spins through empty passes while it waits for the frame limit: only passes
+    // that did real work are frames.
+    double t = Now(), work = t - g_frameT;
+    if (g_frameNo && work > 0.7) { g_ring[g_ringN & 4095] = { g_frameT, work, AbOff() ? 0 : 1, GameFocused() ? 1 : 0 }; ++g_ringN; ++g_frameNo; }
+    if (!g_frameNo) ++g_frameNo;
+    g_frameT = t;
+}
+
+// While looking around, WM_MOUSEMOVE carries nothing we need. Leaving it in the
+// queue (Windows merges the moves into one) spares the main thread from running
+// the whole window procedure chain for each report of a high polling rate mouse.
+static BOOL WINAPI HookPeek(LPMSG m, HWND w, UINT lo, UINT hi, UINT flags) {
+    if (g_measure && g_pumpStart == 0) g_pumpStart = Now();
+    BOOL r;
+    if (g_optSkip && lo == 0 && hi == 0 && g_captured && GetTickCount() - g_lastCapture < 250)
+        r = g_origPeek(m, w, 0, WM_MOUSEMOVE - 1, flags) ||
+            g_origPeek(m, w, WM_MOUSEMOVE + 1, 0xFFFFFFFF, flags);
+    else r = g_origPeek(m, w, lo, hi, flags);
+    if (g_profile && !r) ProfilePump(_ReturnAddress());
+    if (g_measure) {
+        if (r) ++g_msgs;
+        else { g_pumpMs += Now() - g_pumpStart; g_pumpStart = 0; g_newPump = true; }
+    }
+    return r;
+}
+
+static void WritePtr(void** slot, void* v) {
+    DWORD old; 
+    if (VirtualProtect(slot, sizeof v, PAGE_READWRITE, &old)) {
+        InterlockedExchangePointer(slot, v);
+        VirtualProtect(slot, sizeof v, old, &old);
+    }
+}
+
+static bool Inside(HMODULE m, const void* p) {
+    HMODULE o = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              (LPCSTR)p, &o) && o == m;
+}
+
+static void** FindImport(HMODULE m, const char* dll, const char* fn) {
+    if (!m) return nullptr;
+    BYTE* b = (BYTE*)m;
+    auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return nullptr;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(b + dir.VirtualAddress); d->Name; ++d) {
+        if (_stricmp((char*)b + d->Name, dll) || !d->OriginalFirstThunk) continue;
+        auto n = (IMAGE_THUNK_DATA*)(b + d->OriginalFirstThunk);
+        auto f = (IMAGE_THUNK_DATA*)(b + d->FirstThunk);
+        for (; n->u1.AddressOfData; ++n, ++f)
+            if (!(n->u1.Ordinal & IMAGE_ORDINAL_FLAG) &&
+                !strcmp(((IMAGE_IMPORT_BY_NAME*)(b + n->u1.AddressOfData))->Name, fn))
+                return (void**)&f->u1.Function;
+    }
+    return nullptr;
+}
+
+static void* Interface(HMODULE m, const char* name) {
+    auto f = m ? (FactoryFn)GetProcAddress(m, "CreateInterface") : nullptr;
+    return f ? f(name, nullptr) : nullptr;
+}
+
+static void InstallHooks() {
+    if (g_hooked || !g_optRaw) return;
+    HMODULE vgui = GetModuleHandleA("vgui2.dll"), surf = GetModuleHandleA("vguimatsurface.dll");
+    void* input = Interface(vgui, "VGUI_Input005");
+    g_surface = Interface(surf, "VGUI_Surface030");
+    if (!input || !g_surface) { Log("ERROR: vgui interfaces not found, raw input off"); return; }
+    g_inputVt = *(void***)input;
+    void* vis = (*(void***)g_surface)[kSurfaceIsCursorVisible];
+    static const BYTE sig[] = { 0x33, 0xC0, 0x83, 0xB9 };   // xor eax,eax / cmp [ecx+..],1
+    if (!Inside(vgui, g_inputVt[kInputSet]) || !Inside(vgui, g_inputVt[kInputGet]) ||
+        !Inside(surf, vis) || memcmp(vis, sig, sizeof sig)) {
+        Log("ERROR: unexpected game version, raw input off"); return;
+    }
+    QueryPerformanceFrequency(&g_qpf);
+    g_stop = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    g_change = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    g_thread = CreateThread(nullptr, 0, RawThread, nullptr, 0, nullptr);
+    for (int i = 0; g_thread && g_rawState == 0 && i < 200; ++i) Sleep(5);
+    if (g_rawState != 1) { Log("ERROR: raw input thread did not start"); return; }
+
+    g_origSet = (CursorSetFn)g_inputVt[kInputSet];
+    g_origGet = (CursorGetFn)g_inputVt[kInputGet];
+    WritePtr(&g_inputVt[kInputGet], (void*)HookGet);
+    WritePtr(&g_inputVt[kInputSet], (void*)HookSet);
+    if (g_optSkip || g_measure || g_profile) {
+        g_peekSlots[0] = FindImport(GetModuleHandleA("inputsystem.dll"), "USER32.dll", "PeekMessageA");
+        g_peekSlots[1] = FindImport(GetModuleHandleA("engine.dll"), "USER32.dll", "PeekMessageA");
+        g_origPeek = PeekMessageA;
+        for (void** s : g_peekSlots) if (s) WritePtr(s, (void*)HookPeek);
+    }
+    g_hooked = true;
+    Log("Raw input: ON (message filter: inputsystem=%d engine=%d)", g_peekSlots[0] != 0, g_peekSlots[1] != 0);
+}
+
+static void RemoveHooks() {
+    if (g_hooked) {
+        WritePtr(&g_inputVt[kInputGet], (void*)g_origGet);
+        WritePtr(&g_inputVt[kInputSet], (void*)g_origSet);
+        for (void** s : g_peekSlots) if (s) WritePtr(s, (void*)g_origPeek);
+        g_hooked = false;
+    }
+    if (g_thread) {
+        SetEvent(g_stop);
+        WaitForSingleObject(g_thread, 2000);
+        CloseHandle(g_thread); CloseHandle(g_stop); CloseHandle(g_change); g_thread = nullptr; g_rawState = 0;
+    }
+}
+
+// ---------------------------------------------------------------- 4 GB patch
+// The flag is read by Windows when the process is created, so a DLL can only set
+// it in the file for the NEXT start. Usually it is already set: then no file is touched.
+static void CheckLaa() {
+    BYTE* b = (BYTE*)GetModuleHandleA(nullptr);
+    auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    MEMORYSTATUSEX ms = { sizeof ms }; GlobalMemoryStatusEx(&ms);
+    bool on = (nt->FileHeader.Characteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE) != 0;
+    Log("4 GB patch: %s, usable address space %.2f GB", on ? "ACTIVE" : "missing", ms.ullTotalVirtual / 1073741824.0);
+    if (on || !g_optLaa) return;
+
+    char exe[MAX_PATH], tmp[MAX_PATH + 16], bak[MAX_PATH + 16];
+    if (!GetModuleFileNameA(nullptr, exe, MAX_PATH)) return;
+    _snprintf_s(tmp, _TRUNCATE, "%s.4gb.tmp", exe);
+    _snprintf_s(bak, _TRUNCATE, "%s.no4gb.bak", exe);
+    bool ok = CopyFileA(exe, tmp, FALSE) != 0;
+    if (ok) {
+        DWORD off = (DWORD)((BYTE*)&nt->FileHeader.Characteristics - b), n = 0;
+        WORD disk = 0;
+        HANDLE f = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        ok = f != INVALID_HANDLE_VALUE;
+        if (ok) {
+            SetFilePointer(f, off, nullptr, FILE_BEGIN);
+            ok = ReadFile(f, &disk, 2, &n, nullptr) && n == 2 && disk == nt->FileHeader.Characteristics;
+            disk |= IMAGE_FILE_LARGE_ADDRESS_AWARE;
+            if (ok) { SetFilePointer(f, off, nullptr, FILE_BEGIN); ok = WriteFile(f, &disk, 2, &n, nullptr) && n == 2; }
+            CloseHandle(f);
+        }
+    }
+    // A running exe cannot be written, but it can be renamed.
+    if (ok) ok = MoveFileExA(exe, bak, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (ok && !MoveFileExA(tmp, exe, 0)) { MoveFileExA(bak, exe, 0); ok = false; }
+    if (!ok) DeleteFileA(tmp);
+    Log(ok ? "4 GB patch: exe patched, active from the next start (backup: %s)" : "4 GB patch: could not patch the exe (%s)", ok ? bak : exe);
+}
+
+// ---------------------------------------------------------------- borderless window
+// The engine can already do this (-noborder + a windowed video mode of desktop size),
+// there is just no menu entry for it. Alt+Tab then no longer resets the graphics device.
+static bool g_optBorderless = true, g_optExit = true;
+
+static void* g_engineServer; static char g_testCmd[600];   // tests: P3RAW_TESTCMD runs once, some frames after the menu is up
+
+static void GoBorderless(void* engineServer) {
+    void** vt = engineServer ? *(void***)engineServer : nullptr;
+    HMODULE eng = GetModuleHandleA("engine.dll"), t0 = GetModuleHandleA("tier0.dll");
+    auto getCmd = t0 ? (void*(*)())GetProcAddress(t0, "CommandLine_Tier0") : nullptr;
+    void* cmd = getCmd ? getCmd() : nullptr;
+    if (!vt || !cmd || !Inside(eng, vt[2]) || !Inside(eng, vt[36])) { Log("ERROR: borderless window not available"); return; }
+    if (((bool(__fastcall*)(void*, void*))vt[2])(engineServer, nullptr)) return;            // IsDedicatedServer
+    void** cv = *(void***)cmd;
+    ((void(__fastcall*)(void*, void*, const char*, const char*))cv[5])(cmd, nullptr, "-noborder", "");   // AppendParm
+    char line[96];
+    int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
+    _snprintf_s(line, _TRUNCATE, "mat_setvideomode %d %d 1\n", w, h);
+    ((void(__fastcall*)(void*, void*, const char*))vt[36])(engineServer, nullptr, line);     // ServerCommand
+    Log("Borderless window: ON (%dx%d)", w, h);
+    // The game itself starts in exclusive full screen; switching away in those first seconds loses the
+    // graphics device for good (black picture). Its own setting makes the next start windowed at once.
+    HKEY k; DWORD one = 1, v = 0, n = sizeof v;
+    if (!RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Valve\\Source\\p3\\Settings", 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k)) {
+        if (!RegQueryValueExA(k, "ScreenWindowed", nullptr, nullptr, (BYTE*)&v, &n) && v == 0) {
+            DWORD ww = (DWORD)w, hh = (DWORD)h;
+            RegSetValueExA(k, "ScreenWidth", 0, REG_DWORD, (BYTE*)&ww, 4); RegSetValueExA(k, "ScreenHeight", 0, REG_DWORD, (BYTE*)&hh, 4);
+            if (!RegSetValueExA(k, "ScreenWindowed", 0, REG_DWORD, (BYTE*)&one, 4)) Log("Borderless window: the game will start windowed from the next time");
+        }
+        RegCloseKey(k);
+    }
+}
+
+// When the game already started windowed, the command above changes nothing and the frame would stay.
+static void RemoveFrame() {
+    static DWORD next; static int tries;
+    if (tries >= 20 || GetTickCount() < next) return;
+    next = GetTickCount() + 500; ++tries;
+    HWND h = FindWindowA("Valve001", nullptr); DWORD pid = 0;
+    if (h) GetWindowThreadProcessId(h, &pid);
+    if (pid != GetCurrentProcessId() || IsIconic(h)) return;
+    LONG st = GetWindowLongA(h, GWL_STYLE); RECT r; GetClientRect(h, &r);
+    int w = GetSystemMetrics(SM_CXSCREEN), hh = GetSystemMetrics(SM_CYSCREEN);
+    if ((st & WS_CAPTION) != WS_CAPTION) return;
+    SetWindowLongA(h, GWL_STYLE, (st & ~(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) | WS_POPUP);
+    SetWindowPos(h, nullptr, 0, 0, w, hh, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+    Log("Borderless window: frame removed (was %ldx%ld)", r.right, r.bottom);
+}
+
+// ---------------------------------------------------------------- clean exit
+// 1. Client.dll gives the "imgui_font" texture a regenerator object whose code lives in
+//    Client.dll and never takes it back. materialsystem.dll releases it during its own
+//    shutdown, when Client.dll is already gone -> crash. Take it back in time.
+static void DetachFontRegenerator() {
+    HMODULE ms = GetModuleHandleA("materialsystem.dll"), cl = GetModuleHandleA("client.dll");
+    void* mat = Interface(ms, "VMaterialSystem079");
+    if (!mat || !cl) { Log("Exit fix: client or material system already gone"); return; }
+    void** vt = *(void***)mat;
+    if (!Inside(ms, vt[76])) return;
+    void* tex = ((void*(__fastcall*)(void*, void*, const char*, const char*, bool, int))vt[76])   // FindTexture
+        (mat, nullptr, "imgui_font", "Other textures", false, 0);
+    if (!tex) return;
+    void* set = (*(void***)tex)[12];                                                             // SetTextureRegenerator
+    static const BYTE sig[] = { 0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x48 };                            // regenerator is at +0x48
+    if (!Inside(ms, set) || memcmp(set, sig, sizeof sig)) { Log("Exit fix: unexpected game version"); return; }
+    void** regen = *(void***)((BYTE*)tex + 0x48);
+    if (!regen || !Inside(cl, *(void**)regen)) { Log("Exit fix: nothing to detach"); return; }
+    ((void(__fastcall*)(void*, void*, void*))set)(tex, nullptr, nullptr);
+    Log("Exit fix: font texture detached");
+}
+
+// 1b. When quitting from a map, a VideoPanel is still playing. The engine deletes it only after
+//     Client.dll has dropped its material system pointer, so its cleanup calls through null.
+//     Stop every playing panel right before the client shuts down, while everything still works.
+//     (The guard in HookVideoStop is only a safety net.)
+static void** g_clientMaterials;
+static void* g_panels[64]; static int g_panelCount;                // live panels that have started a video
+static void(__fastcall* g_origVideoStop)(void*, void*);
+static void(__fastcall* g_origShutdown)(void*, void*);
+
+// Client.dll calls this at the start of every playback, when a video ends, and from the destructor.
+static void __fastcall HookVideoStop(void* self, void* edx) {
+    static const BYTE dtor[] = { 0xF6, 0x45, 0x08, 0x01 };         // test [ebp+8],1 : "delete this" flag
+    bool dying = !memcmp((BYTE*)_ReturnAddress() + 7, dtor, sizeof dtor);
+    int i = 0; while (i < g_panelCount && g_panels[i] != self) ++i;
+    if (dying) { if (i < g_panelCount) g_panels[i] = g_panels[--g_panelCount]; }
+    else if (i == g_panelCount && i < 64) g_panels[g_panelCount++] = self;
+    if (!*g_clientMaterials) { Log("Exit fix: late video panel cleanup skipped"); return; }
+    g_origVideoStop(self, edx);
+}
+
+static void __fastcall HookShutdown(void* self, void* edx) {
+    int n = g_panelCount;
+    for (int i = 0; i < n; ++i) g_origVideoStop(g_panels[i], nullptr);   // does nothing if already stopped
+    Log("Exit fix: %d video panel(s) checked before client shutdown", n);
+    g_origShutdown(self, edx);
+}
+
+static void InstallVideoFix() {
+    HMODULE cl = GetModuleHandleA("client.dll");
+    if (g_origVideoStop || !cl) return;
+    //  push ebp / mov ebp,esp / push ecx / push esi / mov esi,ecx / mov eax,0FFFFh / push edi / lea edi,[esi+..] / mov byte [esi+..],0 / cmp [esi+..],ax
+    static const char pat[] = "\x55\x8B\xEC\x51\x56\x8B\xF1\xB8\xFF\xFF\x00\x00\x57\x8D\xBE????\xC6\x86????\x00\x66\x39\x86";
+    static const char msk[] = "xxxxxxxxxxxxxxx????xx????xxxx";
+    BYTE* b = (BYTE*)cl; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    BYTE *hit = nullptr, *p = b + sec->VirtualAddress, *end = p + sec->Misc.VirtualSize - 64; int hits = 0;
+    for (; p < end; ++p) {
+        int i = 0; while (msk[i] && (msk[i] == '?' || p[i] == (BYTE)pat[i])) ++i;
+        if (!msk[i]) { hit = p; ++hits; }
+    }
+    static const BYTE use[] = { 0x53, 0x8B, 0x01, 0xFF, 0x90 };          // push ebx / mov eax,[ecx] / call [eax+..]
+    if (hits != 1 || hit[0x2C] != 0x8B || hit[0x2D] != 0x0D || memcmp(hit + 0x32, use, sizeof use)) {
+        Log("Exit fix: video panel code not recognised (%d), skipped", hits); return;
+    }
+    void* client = Interface(cl, "VClient015");
+    void** cvt = client ? *(void***)client : nullptr;
+    if (!cvt || !Inside(cl, cvt[2])) { Log("Exit fix: client interface not found, skipped"); return; }
+    g_clientMaterials = *(void***)(hit + 0x2E);
+    BYTE* t = (BYTE*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    DWORD old;
+    if (!t || !VirtualProtect(hit, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    memcpy(t, hit, 5); t[5] = 0xE9; *(int*)(t + 6) = (int)(hit + 5 - (t + 10));
+    g_origVideoStop = (void(__fastcall*)(void*, void*))t;
+    hit[0] = 0xE9; *(int*)(hit + 1) = (int)((BYTE*)HookVideoStop - (hit + 5));
+    VirtualProtect(hit, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), hit, 5);
+    g_origShutdown = (void(__fastcall*)(void*, void*))cvt[2];      // IBaseClientDLL::Shutdown
+    WritePtr(&cvt[2], (void*)HookShutdown);
+    HMODULE pin;   // the client now jumps into this DLL, so it must stay loaded
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)HookVideoStop, &pin);
+    Log("Exit fix: video panel guard ON");
+}
+
+// 2. ExitProcess kills all other threads first and then runs Client.dll's static
+//    destructors, which wait forever for a material system lock held by a killed thread.
+//    By then the engine has shut down and saved everything, so end the process directly.
+static void WINAPI HookExit(UINT code) {
+    Log("Exit fix: process ended (code %u)", code);
+    TerminateProcess(GetCurrentProcess(), code);
+}
+
+static void InstallExitFix() {
+    HMODULE pin;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)HookExit, &pin);
+    static const char* mods[] = { nullptr, "launcher.dll", "engine.dll", "client.dll" };
+    int n = 0;
+    for (auto m : mods)
+        if (void** s = FindImport(GetModuleHandleA(m), "KERNEL32.dll", "ExitProcess")) { WritePtr(s, (void*)HookExit); ++n; }
+    Log("Exit fix: %d exit points", n);
+}
+
+// ---------------------------------------------------------------- frame rate fixes
+static bool g_optMenuScan = true; static int g_optVideoFps = 30;
+
+static BYTE* FindCode(HMODULE m, const char* pat, const char* msk, int* hits) {
+    BYTE* b = (BYTE*)m; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    BYTE *hit = nullptr, *p = b + sec->VirtualAddress, *end = p + sec->Misc.VirtualSize - 256; *hits = 0;
+    for (; p < end; ++p) {
+        int i = 0; while (msk[i] && (msk[i] == '?' || p[i] == (BYTE)pat[i])) ++i;
+        if (!msk[i]) { hit = p; ++*hits; }
+    }
+    return hit;
+}
+
+// 1. Client.dll walks the complete menu panel tree in every frame and formats every panel's
+//    name with printf, only to find "LoadLevelDialog" and keep it hidden off the screen.
+//    Search once, remember the panel through the game's own safe handle, and then only repeat
+//    the hiding. If the handle dies, search again (without the string formatting).
+typedef int(__fastcall* PanelCountFn)(void*, void*, unsigned);
+typedef unsigned(__fastcall* PanelChildFn)(void*, void*, unsigned, int);
+typedef const char*(__fastcall* PanelNameFn)(void*, void*, unsigned);
+typedef void(__fastcall* PanelPosFn)(void*, void*, unsigned, int, int);
+typedef void(__fastcall* PanelFlagFn)(void*, void*, unsigned, bool);
+typedef unsigned(__fastcall* HandleFn)(void*, void*, unsigned);
+static void **g_ipanel, **g_ivgui; static void* (*g_engineVgui)(); static void(__cdecl* g_origHide)(const char*);
+
+static unsigned FindPanel(void* ip, void** vt, unsigned panel, const char* name, int depth) {
+    int n = ((PanelCountFn)vt[17])(ip, nullptr, panel);
+    for (int i = 0; i < n && depth < 64; ++i) {
+        unsigned c = ((PanelChildFn)vt[18])(ip, nullptr, panel, i);
+        const char* s = ((PanelNameFn)vt[35])(ip, nullptr, c);
+        if (s && !_stricmp(s, name)) return c;
+        if (unsigned r = FindPanel(ip, vt, c, name, depth + 1)) return r;
+    }
+    return 0;
+}
+
+static void __cdecl HookHide(const char* name) {
+    static unsigned handle = 0xFFFFFFFF;
+    void *ev = g_engineVgui(), *ip = *g_ipanel, *iv = *g_ivgui;
+    if (!ev || !ip || !iv || AbOff()) { g_origHide(name); return; }
+    void **vt = *(void***)ip, **hv = *(void***)iv;
+    unsigned panel = handle != 0xFFFFFFFF ? ((HandleFn)hv[16])(iv, nullptr, handle) : 0;           // HandleToPanel
+    const char* s = panel ? ((PanelNameFn)vt[35])(ip, nullptr, panel) : nullptr;
+    if (!s || _stricmp(s, name)) {
+        void* q = ((void*(__fastcall*)(void*, void*))(*(void***)ev)[29])(ev, nullptr);
+        if (!q) return;
+        unsigned root = ((unsigned(__fastcall*)(void*, void*, int))(*(void***)q)[1])(q, nullptr, 0);
+        panel = FindPanel(ip, vt, root, name, 0);
+        handle = panel ? ((HandleFn)hv[15])(iv, nullptr, panel) : 0xFFFFFFFF;                      // PanelToHandle
+        if (!panel) return;
+    }
+    ((PanelPosFn)vt[2])(ip, nullptr, panel, -99999, -99999);      // exactly what the original does once it found it
+    ((PanelFlagFn)vt[14])(ip, nullptr, panel, false);
+    ((PanelFlagFn)vt[56])(ip, nullptr, panel, false);
+}
+
+static void InstallMenuScanFix() {
+    HMODULE cl = GetModuleHandleA("client.dll"); int hits = 0;
+    if (g_origHide || !cl) return;
+    // push ebp / mov ebp,esp / sub esp,14h / call EngineVGui / mov ecx,eax / mov edx,[eax] / call [edx+74h] / test eax,eax / je
+    BYTE* f = FindCode(cl, "\x55\x8B\xEC\x83\xEC\x14\xE8????\x8B\xC8\x8B\x10\xFF\x52\x74\x85\xC0\x0F\x84", "xxxxxxx????xxxxxxxxxxx", &hits);
+    static const BYTE hide[] = { 0x68, 0x61, 0x79, 0xFE, 0xFF, 0x68, 0x61, 0x79, 0xFE, 0xFF };   // push -99999 twice
+    if (hits != 1 || f[0x39] != 0x8B || f[0x3A] != 0x0D || f[0x120] != 0x8B || f[0x121] != 0x0D || memcmp(f + 0x134, hide, sizeof hide)) { Log("Menu scan fix: code not recognised (%d), skipped", hits); return; }
+    BYTE* t = (BYTE*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); DWORD old;
+    if (!t || !VirtualProtect(f, 6, PAGE_EXECUTE_READWRITE, &old)) return;
+    g_engineVgui = (void*(*)())(f + 11 + *(int*)(f + 7));
+    g_ipanel = *(void***)(f + 0x3B); g_ivgui = *(void***)(f + 0x122);
+    memcpy(t, f, 6); t[6] = 0xE9; *(int*)(t + 7) = (int)(f + 6 - (t + 11));
+    g_origHide = (void(__cdecl*)(const char*))t;
+    *(int*)(f + 1) = (int)((BYTE*)HookHide - (f + 5)); f[0] = 0xE9; f[5] = 0x90;
+    VirtualProtect(f, 6, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 6);
+    Log("Menu scan fix: ON");
+}
+
+// 2. valve_bink.dll decodes and uploads all video textures in every GAME frame, even when the
+//    next VIDEO frame is not due yet. Only let it work when a new frame is due, at most
+//    VideoMaxFps times a second (it catches up with the sound by skipping frames itself).
+typedef bool(__fastcall* BikUpdateFn)(void*, void*, unsigned short);
+static BikUpdateFn g_origBik; static int(WINAPI *g_binkWait)(void*), (WINAPI *g_binkSkip)(void*), (WINAPI *g_binkDo)(void*); static void(WINAPI* g_binkNext)(void*);
+static uint32_t g_bikDone, g_bikSkipped; static bool g_optVideoLock = true;
+
+// The panel that plays videos on the screen (cutscenes, logos) calls the update from its Paint:
+// test al,al / sete al / test al,al / je / mov byte [ebx+287h],1. Videos on objects in the
+// world come from elsewhere and must not slow the game down.
+static bool FromVideoPanel(const BYTE* r) {
+    static const BYTE a[] = { 0x84, 0xC0, 0x0F, 0x94, 0xC0, 0x84, 0xC0, 0x74 }, b[] = { 0xC6, 0x83, 0x87, 0x02, 0x00, 0x00, 0x01 };
+    return !memcmp(r, a, sizeof a) && !memcmp(r + 9, b, sizeof b);
+}
+
+// While such a video plays, the whole game runs at the video's own frame rate: one game frame
+// for each video frame. Never waits longer than one video frame (a paused video is never due).
+// Returns true when the next video frame is due.
+static bool WaitForVideoFrame(const uint32_t* bink, double lastT) {
+    uint32_t num = bink[5], den = bink[6];                         // BINK: FrameRate, FrameRateDiv
+    double period = num && den ? 1000.0 * den / num : 0;
+    if (period < 8 || period > 100) return false;
+    static const void* logged;
+    if (logged != bink) { logged = bink; Log("Video lock: %ux%u at %.2f fps", bink[0], bink[1], 1000 / period); }
+    timeBeginPeriod(1);
+    bool due;
+    while (!(due = !g_binkWait((void*)bink)) && Now() - lastT < period + 3) Sleep(1);
+    timeEndPeriod(1);
+    return due;
+}
+
+static bool __fastcall HookBik(void* self, void* edx, unsigned short h) {
+    static struct { void* bink; double t; } last[16];
+    if (h == 0xFFFF || AbOff()) return g_origBik(self, edx, h);
+    void* mat = *(void**)(*(BYTE**)((BYTE*)self + 8) + h * 8);
+    void* bink = mat ? *(void**)((BYTE*)mat + 0x10) : nullptr;
+    auto& l = last[h & 15]; double t = Now();
+    if (bink && g_optVideoLock && FromVideoPanel((const BYTE*)_ReturnAddress())) {
+        // The original shows a frame in one pass and only steps to the next one in another pass, so
+        // the game would draw twice for each video frame. Step here, then let it decode and show.
+        const volatile uint32_t* v = (const volatile uint32_t*)bink;   // [2] number of frames, [3] current frame
+        static void* shownBink; static uint32_t shown;                 // the frame that is decoded and on the screen
+        if (l.bink == bink && shownBink == bink && shown == v[3] && WaitForVideoFrame((const uint32_t*)bink, l.t) && v[3] < v[2]) {
+            for (int i = 0; i < 30 && v[3] + 1 < v[2] && g_binkSkip(bink); ++i) { g_binkNext(bink); g_binkDo(bink); }   // late: catch up with the sound
+            g_binkNext(bink);
+        }
+        shownBink = bink; shown = v[3];
+        l.bink = bink; l.t = Now(); ++g_bikDone;
+        if (g_profile) {                                           // diagnostics: real rate and position of the playback
+            static double t0; static uint32_t n, f0; const uint32_t* b = (const uint32_t*)bink;
+            if (!n || l.t - t0 > 5000 || b[3] < f0) { if (n) Log("Video lock: %u game frames, %d video frames in %.2f s", n, (int)(b[3] - f0), (l.t - t0) / 1000); t0 = l.t; n = 0; f0 = b[3]; }
+            ++n;
+        }
+        return g_origBik(self, edx, h);
+    }
+    if (g_optVideoFps > 0 && bink && l.bink == bink && t - l.t < 100 && (t - l.t < 1000.0 / g_optVideoFps - 8 || g_binkWait(bink))) { ++g_bikSkipped; return true; }
+    l.bink = bink; l.t = t; ++g_bikDone;
+    return g_origBik(self, edx, h);
+}
+
+static void InstallBikFix() {
+    HMODULE vb = GetModuleHandleA("valve_bink.dll"), bk = GetModuleHandleA("binkw32.dll");
+    if (g_origBik || !vb || !bk || (g_optVideoFps <= 0 && !g_optVideoLock)) return;
+    g_binkWait = (int(WINAPI*)(void*))GetProcAddress(bk, "_BinkWait@4");
+    g_binkSkip = (int(WINAPI*)(void*))GetProcAddress(bk, "_BinkShouldSkip@4");
+    g_binkDo = (int(WINAPI*)(void*))GetProcAddress(bk, "_BinkDoFrame@4");
+    g_binkNext = (void(WINAPI*)(void*))GetProcAddress(bk, "_BinkNextFrame@4");
+    if (!g_binkSkip || !g_binkDo || !g_binkNext) g_optVideoLock = false;
+    int hits = 0;
+    // CBik::Update: mov ax,[esp+4] / cmp ax,0FFFFh / jne / xor al,al / ret 4 / mov ecx,[ecx+8] / movzx eax,ax / lea eax,[ecx+eax*8] / mov ecx,[eax] / call / ret 4
+    BYTE* f = FindCode(vb, "\x66\x8B\x44\x24\x04\x66\x3D\xFF\xFF\x75\x05\x32\xC0\xC2\x04\x00\x8B\x49\x08\x0F\xB7\xC0\x8D\x04\xC1\x8B\x08\xE8????\xC2\x04\x00",
+                       "xxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxx", &hits);
+    BYTE* u = hits == 1 ? f + 32 + *(int*)(f + 28) : nullptr;      // the per-video update it calls
+    static const BYTE sig[] = { 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x10 };  // push esi / mov esi,ecx / mov eax,[esi+10h]
+    void** slot = nullptr; int refs = 0;
+    if (u && Inside(vb, u) && !memcmp(u, sig, sizeof sig)) {       // its only reference is the interface's vtable
+        BYTE* b = (BYTE*)vb; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+        auto sec = IMAGE_FIRST_SECTION(nt) + 1;
+        for (void** q = (void**)(b + sec->VirtualAddress), **e = q + sec->Misc.VirtualSize / 4; q < e; ++q) if (*q == f) { slot = q; ++refs; }
+    }
+    if (!g_binkWait || refs != 1) { Log("Video fix: code not recognised (%d/%d), skipped", hits, refs); return; }
+    if (!g_qpf.QuadPart) QueryPerformanceFrequency(&g_qpf);
+    g_origBik = (BikUpdateFn)f; WritePtr(slot, (void*)HookBik);
+    Log("Video fix: ON (max %d fps, lock to the video: %s)", g_optVideoFps, g_optVideoLock ? "ON" : "OFF");
+}
+
+static void PinSelf() {
+    HMODULE pin; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)PinSelf, &pin);
+}
+
+static void InstallFpsFixes() {
+    if (g_optMenuScan) InstallMenuScanFix();
+    InstallBikFix();
+    if (g_origHide || g_origBik) PinSelf();
+}
+
+// ---------------------------------------------------------------- dynamic shadows
+// The game renders moving shadows for characters and objects, but half of the maps project them
+// straight down (hidden under the character), only 75 units far, or almost transparent. Read the
+// map's own sun and shadow settings and repeat them as console commands with better values.
+static bool g_optShadows = true; static char g_shadowCmd[200]; static int g_shadowStep; static DWORD g_shadowNext;
+
+static bool EntKey(const char* b, const char* e, const char* key, char* out, size_t n) {
+    char k[64]; int kl = _snprintf_s(k, _TRUNCATE, "\"%s\" \"", key);
+    for (const char* p = b; p + kl < e; ++p) if (!memcmp(p, k, kl)) {
+        p += kl; size_t i = 0; while (p < e && *p != '"' && i + 1 < n) out[i++] = *p++;
+        out[i] = 0; return true;
+    }
+    return false;
+}
+
+static void PrepareShadows(const char* map) {
+    g_shadowCmd[0] = 0; g_shadowStep = 0; g_shadowNext = 0;
+    if (!g_optShadows || !map || !_stricmp(map, "main_menu") || strpbrk(map, ":%")) return;
+    char path[MAX_PATH + 64]; _snprintf_s(path, _TRUNCATE, "%s\\..\\maps\\%s.bsp", g_dir, map);
+    FILE* f = _fsopen(path, "rb", _SH_DENYNO); if (!f) return;
+    int h[4] = {}; char* t = nullptr; size_t n = 0;                // "VBSP", version, entity lump offset, length
+    if (fread(h, 4, 4, f) == 4 && h[0] == 0x50534256 && h[2] > 0 && h[3] > 0 && h[3] < 64 << 20 && !fseek(f, h[2], SEEK_SET) && (t = (char*)malloc(h[3]))) n = fread(t, 1, h[3], f);
+    fclose(f);
+    bool tilted = false, off = false; float yaw = 30, elev = 55; int c[3] = { 128, 128, 128 }; char v[64], cls[64];
+    for (char *b = t, *end = t + n; b && b < end;) {
+        char* e = (char*)memchr(b, '}', end - b); if (!e) break;
+        if (EntKey(b, e, "classname", cls, sizeof cls)) {
+            float a[3] = {};
+            if (!strcmp(cls, "shadow_control")) {
+                if (EntKey(b, e, "angles", v, sizeof v) && sscanf_s(v, "%f %f %f", &a[0], &a[1], &a[2]) == 3 && a[0] > 25 && a[0] < 85) tilted = true;
+                if (EntKey(b, e, "color", v, sizeof v)) sscanf_s(v, "%d %d %d", &c[0], &c[1], &c[2]);
+                if (EntKey(b, e, "disableallshadows", v, sizeof v) && v[0] == '1') off = true;
+            } else if (!strcmp(cls, "light_environment")) {
+                if (EntKey(b, e, "angles", v, sizeof v) && sscanf_s(v, "%f %f %f", &a[0], &a[1], &a[2]) == 3) yaw = a[1];
+                if (EntKey(b, e, "pitch", v, sizeof v)) elev = fabsf((float)atof(v));
+            }
+        }
+        b = e + 1;
+    }
+    free(t);
+    if (off || !n) return;                                         // the map does not want shadows
+    if (elev < 50) elev = 50; if (elev > 65) elev = 65;
+    const float r = 3.14159265f / 180; char dir[80] = "";
+    if (!tilted) _snprintf_s(dir, _TRUNCATE, "r_shadowdir %.3f %.3f %.3f;", cosf(elev * r) * cosf(yaw * r), cosf(elev * r) * sinf(yaw * r), -sinf(elev * r));
+    for (int& x : c) x = x > 100 ? 100 : x < 0 ? 0 : x;
+    _snprintf_s(g_shadowCmd, _TRUNCATE, "%sr_shadowdist 200;r_shadowcolor %d %d %d\n", dir, c[0], c[1], c[2]);
+    Log("Shadows: %.*s", (int)strlen(g_shadowCmd) - 1, g_shadowCmd);
+}
+
+// The map sends its own values when it starts, so repeat ours a few times after loading.
+static void RunShadows(void* server) {
+    static const DWORD wait[] = { 500, 1500, 3000, 5000 };
+    if (!g_shadowCmd[0] || !server || g_shadowStep > 4) return;
+    DWORD t = GetTickCount();
+    if (g_shadowStep && (int)(t - g_shadowNext) < 0) return;
+    if (g_shadowStep) ((void(__fastcall*)(void*, void*, const char*))(*(void***)server)[36])(server, nullptr, g_shadowCmd);
+    g_shadowNext = t + (g_shadowStep < 4 ? wait[g_shadowStep] : 0); ++g_shadowStep;
+}
+
+// ---------------------------------------------------------------- coat
+// The game contains collision between the player's coat bones and legs (C_P3_Player::
+// FixPlayerCoatBones), but it is switched off by a cheat variable. The bones are only looked up
+// while a model loads, so the variable cannot simply be set later: remove both checks instead.
+static bool g_optCoat = true; static int g_coatRadius = 150;
+
+//
+// The original also pushes a bone towards the nearest side of the leg. When the leg has already
+// passed the cloth (fast turns, running) that is the inner side, so the leg stays outside. This
+// version always pushes outwards: front panels to the front, side panels to the side, back panels
+// to the back, until they are in front of the leg.
+struct CoatBone { const char* name; float radius; int index, parent; };
+struct CoatLeg { const char* name; int index; float a[3], b[3], radius; BYTE color[4]; };      // capsule in the leg bone's space
+static CoatBone* g_coatBones; static CoatLeg* g_coatLegs;
+
+struct V3 { float x, y, z; };
+static V3 operator+(V3 a, V3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static V3 operator-(V3 a, V3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static V3 operator*(V3 a, float f) { return { a.x * f, a.y * f, a.z * f }; }
+static float Dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static bool Norm(V3& a) { float l = sqrtf(Dot(a, a)); if (!(l > 0.01f)) return false; a = a * (1 / l); return true; }
+static V3 BonePos(const float* m) { return { m[3], m[7], m[11] }; }
+static V3 BonePoint(const float* m, const float* v) {
+    return { m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3], m[4] * v[0] + m[5] * v[1] + m[6] * v[2] + m[7], m[8] * v[0] + m[9] * v[1] + m[10] * v[2] + m[11] };
+}
+
+// How far must p move along dir to get in front of the capsule a-b with radius r? Fades to 0 when
+// the leg is beside the path, so that nothing jumps.
+static float PushOut(V3 p, V3 dir, V3 a, V3 b, float r) {
+    const float fade = 4;
+    V3 d = b - a, ap = a - p; float ds = Dot(d, dir), as = Dot(ap, dir);
+    if (as + r <= 0 && as + ds + r <= 0) return 0;       // already in front of the leg
+    V3 dp = d - dir * ds, app = ap - dir * as; float dd = Dot(dp, dp), best = 0;
+    float u = dd > 0.01f ? -Dot(app, dp) / dd : 0; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const float us[3] = { u, 0, 1 };
+    for (float k : us) {
+        V3 c = app + dp * k; float dist = Dot(c, c), t = as + ds * k;
+        if (dist >= (r + fade) * (r + fade)) continue;
+        dist = sqrtf(dist);
+        if (dist < r) t += sqrtf(r * r - dist * dist); else t *= 1 - (dist - r) / fade;
+        if (t > best) best = t;
+    }
+    return best;
+}
+
+static void FixCoat(float* bones) {
+    enum { kBones = 36, kLegs = 6 };
+    // first table row and length of each chain, and its direction: right part, front part
+    static const struct { int first, count; float side, front; } chains[] = {
+        { 0, 7, 0.45f, -0.9f }, { 7, 5, 1, 0 }, { 12, 7, -0.45f, -0.9f }, { 19, 6, 0.45f, 0.9f }, { 25, 5, -1, 0 }, { 30, 6, -0.45f, 0.9f } };
+    if (!bones) return;
+    CoatBone* t = g_coatBones; V3 pos[kBones], a[kLegs], b[kLegs];
+    for (int i = 0; i < kBones; ++i) if (t[i].index <= 0 || t[i].index >= 128) return;        // another outfit, no coat
+    for (int i = 0; i < kLegs; ++i) if (g_coatLegs[i].index <= 0 || g_coatLegs[i].index >= 128) return;
+    for (int i = 0; i < kBones; ++i) pos[i] = BonePos(bones + 12 * t[i].index);
+    for (int i = 0; i < kLegs; ++i) { const float* m = bones + 12 * g_coatLegs[i].index; a[i] = BonePoint(m, g_coatLegs[i].a); b[i] = BonePoint(m, g_coatLegs[i].b); }
+    // the hips' own axes, from the top of the coat: right = side panels, front = front minus back panels
+    V3 right = pos[7] - pos[25], front = pos[19] + pos[30] - pos[0] - pos[12];
+    if (!Norm(right)) return;
+    front = front - right * Dot(front, right);
+    if (!Norm(front)) return;
+    // The cloth is stretched between the panels, so points between the bones are tested as well,
+    // on rows from the hips to the hem. bindY: height of the bones in the model's rest pose.
+    static const float bindY[6][7] = {
+        { 40.4f, 37.4f, 34.4f, 26.2f, 21.4f, 16.5f, 11.0f }, { 41.1f, 38.3f, 28.0f, 22.9f, 17.8f }, { 40.4f, 37.4f, 34.4f, 26.2f, 21.4f, 16.5f, 11.0f },
+        { 41.8f, 39.1f, 28.4f, 23.4f, 18.2f, 10.6f }, { 41.1f, 38.3f, 28.0f, 22.9f, 17.8f }, { 41.8f, 39.1f, 28.4f, 23.4f, 18.2f, 10.6f } };
+    static const int seams[5][2] = { { 0, 2 }, { 0, 1 }, { 1, 3 }, { 2, 4 }, { 4, 5 } };          // back-back, back-side, side-front; the front is open
+    enum { kRows = 11 };
+    float scale = g_coatRadius / 100.0f, push[kBones] = {}, rad[6][kRows], w[6][kRows]; V3 dirs[6], pt[6][kRows]; int lo[6][kRows];
+    for (int c = 0; c < 6; ++c) {
+        dirs[c] = right * chains[c].side + front * chains[c].front; if (!Norm(dirs[c])) return;
+        int f = chains[c].first, n = chains[c].count;
+        for (int r = 0; r < kRows; ++r) {
+            float y = 40.4f - r * 2.94f; int k = 0; while (k < n - 2 && y < bindY[c][k + 1]) ++k;
+            float t01 = (bindY[c][k] - y) / (bindY[c][k] - bindY[c][k + 1]); if (t01 < 0) t01 = 0;    // >1: hem below the last side bone
+            lo[c][r] = f + k; w[c][r] = t01; pt[c][r] = pos[f + k] + (pos[f + k + 1] - pos[f + k]) * t01;
+            float q = t01 > 1 ? 1 : t01; rad[c][r] = (t[f + k].radius * (1 - q) + t[f + k + 1].radius * q) * scale; if (r < 5 && rad[c][r] < 1.4f * scale) rad[c][r] = 1.4f * scale;      // thin spots at the hip
+        }
+    }
+    auto need = [&](V3 p, V3 dir, float r) { float m = 0; for (int l = 0; l < kLegs; ++l) { float x = PushOut(p, dir, a[l], b[l], g_coatLegs[l].radius + r); if (x > m) m = x; } return m; };
+    auto give = [&](int c, int r, float x) {
+        float q = w[c][r] > 1 ? 1 : w[c][r], u0 = 2 * (1 - q), u1 = 2 * q; int k = lo[c][r];
+        u0 = x * (u0 > 1 ? 1 : u0); u1 = x * (u1 > 1 ? 1 : u1);
+        if (u0 > push[k]) push[k] = u0;
+        if (u1 > push[k + 1]) push[k + 1] = u1;
+    };
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 0; c < 6; ++c) give(c, r, need(pt[c][r], dirs[c], rad[c][r]));
+        for (auto& s : seams) for (int m = 1; m <= 3; ++m) {
+            float q = m * 0.25f; int c0 = s[0], c1 = s[1]; V3 dir = dirs[c0] * (1 - q) + dirs[c1] * q; if (!Norm(dir)) continue;
+            float x = need(pt[c0][r] * (1 - q) + pt[c1][r] * q, dir, rad[c0][r] * (1 - q) + rad[c1][r] * q);
+            give(c0, r, x * (m == 3 ? 0.6f : 1)); give(c1, r, x * (m == 1 ? 0.6f : 1));
+        }
+    }
+    for (int c = 0; c < 6; ++c) {
+        float* p = push + chains[c].first; int n = chains[c].count;
+        for (int i = 1; i < n; ++i) if (p[i] < p[i - 1] * 0.7f) p[i] = p[i - 1] * 0.7f;      // the cloth hangs together
+        for (int i = n - 1; i > 0; --i) if (p[i - 1] < p[i] * 0.5f) p[i - 1] = p[i] * 0.5f;
+        for (int i = 0; i < n; ++i) {
+            float x = p[i] > 30 ? 30 : p[i]; if (!(x > 0)) continue;
+            int k = chains[c].first + i; float* m = bones + 12 * t[k].index; V3 q = pos[k] + dirs[c] * x;
+            m[3] = q.x; m[7] = q.y; m[11] = q.z;
+        }
+    }
+}
+
+static void __fastcall HookCoat(void*, void*, float* bones, void*) {
+    static int n; static LONGLONG sum; LARGE_INTEGER a, b, f;
+    if (n >= 1000) { FixCoat(bones); return; }
+    QueryPerformanceCounter(&a); FixCoat(bones); QueryPerformanceCounter(&b); sum += b.QuadPart - a.QuadPart;
+    if (++n == 1000) { QueryPerformanceFrequency(&f); Log("Coat fix: %.1f us per call", sum * 1e6 / f.QuadPart / n); }
+}
+
+static void InstallCoatFix() {
+    static bool done; HMODULE cl = GetModuleHandleA("client.dll"); int h1 = 0, h2 = 0; DWORD old;
+    if (done || !cl) return;
+    done = true;
+    // FixPlayerCoatBones: mov ebx,[ebp+8] / test ebx,ebx / je / mov eax,[cvar] / cmp [eax+30h],0 / je / push edi / push 1800h
+    BYTE* a = FindCode(cl, "\x8B\x5D\x08\x85\xDB\x0F\x84????\xA1????\x83\x78\x30\x00\x0F\x84????\x57\x68\x00\x18\x00\x00", "xxxxxxx????x????xxxxxx????xxxxxx", &h1);
+    // bone lookup when a model loads: mov edx,[cvar] / cmp [edx+30h],0 / je / xor esi,esi
+    BYTE* c = FindCode(cl, "\x8B\x15????\x83\x7A\x30\x00\x74\x76\x33\xF6", "xx????xxxxxxxx", &h2);
+    static const BYTE entry[] = { 0x55, 0x8B, 0xEC, 0xB8, 0x74, 0x18, 0x00, 0x00 };
+    BYTE* f = h1 == 1 ? a - 0x2A : nullptr;
+    bool ok = f && h2 == 1 && !memcmp(f, entry, sizeof entry) && *(DWORD*)(a + 12) == *(DWORD*)(c + 2) && c[0x32] == 0xBE && c[0x13] == 0xFF && c[0x14] == 0xB6;
+    if (ok) {
+        g_coatBones = (CoatBone*)(*(DWORD*)(c + 0x33) - 12);       // mov esi, table + 0Ch
+        g_coatLegs = (CoatLeg*)*(DWORD*)(c + 0x15);                // push [esi + table]
+        ok = Inside(cl, g_coatBones) && Inside(cl, g_coatLegs) && (BYTE*)(g_coatLegs + 6) <= (BYTE*)g_coatBones;
+        for (int i = 0; ok && i < 36; ++i) ok = Inside(cl, (void*)g_coatBones[i].name) && !strncmp(g_coatBones[i].name, "Coat", 4);
+        ok = ok && !strcmp(g_coatBones[7].name, "CoatS_R1") && !strcmp(g_coatBones[25].name, "CoatS_L1") && !strcmp(g_coatBones[19].name, "CoatF_R1") && !strcmp(g_coatBones[30].name, "CoatF_L1") && !strcmp(g_coatLegs[0].name, "bip_hip_R");
+    }
+    if (!ok) { Log("Coat fix: code not recognised (%d/%d), skipped", h1, h2); return; }
+    // two mistakes in the game's table: a name typed as "CoatS_R2, 0.5f" is never found, and Coat_L5 has radius 0 (Coat_R5: 2)
+    for (int i = 0; i < 36; ++i) {
+        if (!strcmp(g_coatBones[i].name, "CoatS_R2, 0.5f")) { g_coatBones[i].name = "CoatS_R2"; g_coatBones[i].radius = 0.5f; }
+        if (!strcmp(g_coatBones[i].name, "Coat_L5") && g_coatBones[i].radius == 0) g_coatBones[i].radius = 2;
+    }
+    if (g_coatRadius < 0 || g_coatRadius > 400) g_coatRadius = 150;
+    if (!VirtualProtect(c + 10, 2, PAGE_EXECUTE_READWRITE, &old)) return;
+    memset(c + 10, 0x90, 2); VirtualProtect(c + 10, 2, old, &old);
+    if (!VirtualProtect(f, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    *(int*)(f + 1) = (int)((BYTE*)HookCoat - (f + 5)); f[0] = 0xE9; VirtualProtect(f, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), nullptr, 0); PinSelf();
+    Log("Coat fix: ON (radius %d%%)", g_coatRadius);
+}
+
+// ---------------------------------------------------------------- crash while loading
+// The baked lighting of props is read on a loader thread and copied into a vertex buffer. When that
+// buffer could not be locked, shaderapidx9 hands out a pointer to a small scratch area among its own
+// variables (meant for single values). The engine does not check this and copies everything there,
+// over the mesh manager behind it: access violation in shaderapidx9 (+1f10b, +19c39) soon after.
+static bool g_optLoad = true;
+static void* __cdecl HookLightCopy(void* dst, const void* src, size_t n) {
+    static HMODULE sh = GetModuleHandleA("shaderapidx9.dll"); static LONG skipped;
+    if (dst && !(sh && Inside(sh, dst))) return memcpy(dst, src, n);
+    if (InterlockedIncrement(&skipped) <= 20) Log("Load fix: stopped a copy of %u bytes over shaderapidx9 (would have crashed)", (unsigned)n);
+    return dst;
+}
+static void InstallLoadFix() {
+    static bool done; HMODULE en = GetModuleHandleA("engine.dll"); int hits = 0; DWORD old;
+    if (done || !en) return;
+    done = true;
+    // mov edx,[esi] / add eax,eax x2 / push eax / mov eax,[ecx+8] / mov ecx,[eax+ebx] / add edx,edi / push edx / push ecx / call memcpy / mov eax,[esp+30h]
+    BYTE* f = FindCode(en, "\x8B\x16\x03\xC0\x03\xC0\x50\x8B\x41\x08\x8B\x0C\x18\x03\xD7\x52\x51\xE8????\x8B\x44\x24\x30\x83\xC0\x01\x83\xC4\x0C", "xxxxxxxxxxxxxxxxxx????xxxxxxxxxx", &hits);
+    if (hits != 1 || !VirtualProtect(f + 18, 4, PAGE_EXECUTE_READWRITE, &old)) { Log("Load fix: code not recognised (%d), skipped", hits); return; }
+    *(int*)(f + 18) = (int)((BYTE*)HookLightCopy - (f + 22));
+    VirtualProtect(f + 18, 4, old, &old); FlushInstructionCache(GetCurrentProcess(), f, 32); PinSelf();
+    Log("Load fix: ON");
+}
+
+// ---------------------------------------------------------------- engine plugin (ISERVERPLUGINCALLBACKS002)
+class Plugin {
+public:
+    virtual bool Load(void* (*engineFactory)(const char*, int*), void*) {
+        char log[MAX_PATH + 32], ini[MAX_PATH + 32];
+        _snprintf_s(log, _TRUNCATE, "%s\\p3rawinput.log", g_dir); DeleteFileA(log);
+        _snprintf_s(ini, _TRUNCATE, "%s\\p3rawinput.ini", g_dir);
+        g_optRaw  = GetPrivateProfileIntA("p3rawinput", "RawInput", 1, ini) != 0;
+        g_optSkip = GetPrivateProfileIntA("p3rawinput", "SkipMouseMessages", 1, ini) != 0;
+        g_noLegacy = GetPrivateProfileIntA("p3rawinput", "NoLegacyMouse", 1, ini) != 0;
+        g_optLaa  = GetPrivateProfileIntA("p3rawinput", "Patch4GB", 1, ini) != 0;
+        char e[4]; g_measure = GetEnvironmentVariableA("P3RAW_MEASURE", e, 4) != 0;
+        g_pass = g_measure && GetEnvironmentVariableA("P3RAW_PASSTHROUGH", e, 4) != 0;
+        if (g_measure) { g_batch = !GetEnvironmentVariableA("P3RAW_NOBATCH", e, 4); if (g_pass) g_noLegacy = false; }
+        g_testOnly = GetEnvironmentVariableA("P3RAW_TESTONLY", e, 4) != 0;
+        if (GetPrivateProfileIntA("p3rawinput", "Measure", 0, ini)) g_measure = true;
+        g_optBorderless = GetPrivateProfileIntA("p3rawinput", "Borderless", 1, ini) != 0;
+        g_optExit = GetPrivateProfileIntA("p3rawinput", "ExitFix", 1, ini) != 0;
+        g_ab = GetEnvironmentVariableA("P3RAW_AB", e, 4) != 0;
+        g_profile = GetPrivateProfileIntA("p3rawinput", "Profile", 0, ini) != 0;
+        g_timesOnly = GetPrivateProfileIntA("p3rawinput", "Profile", 0, ini) == 2;
+        CheckLaa();
+        InstallHooks();
+        if (g_optExit) InstallVideoFix();
+        g_optMenuScan = GetPrivateProfileIntA("p3rawinput", "MenuScanFix", 1, ini) != 0;
+        g_optVideoFps = GetPrivateProfileIntA("p3rawinput", "VideoMaxFps", 30, ini);
+        g_optShadows = GetPrivateProfileIntA("p3rawinput", "DynamicShadows", 1, ini) != 0 && !GetEnvironmentVariableA("P3RAW_NOSHADOWS", e, 4);
+        g_optCoat = GetPrivateProfileIntA("p3rawinput", "CoatFix", 1, ini) != 0; g_coatRadius = GetPrivateProfileIntA("p3rawinput", "CoatRadius", 150, ini);
+        if (GetEnvironmentVariableA("P3RAW_NOCOAT", e, 4)) g_optCoat = false;
+        { char cr[8]; if (GetEnvironmentVariableA("P3RAW_COATR", cr, 8)) g_coatRadius = (int)strtol(cr, nullptr, 10); }
+        if (g_optCoat) InstallCoatFix();
+        g_optLoad = GetPrivateProfileIntA("p3rawinput", "LoadFix", 1, ini) != 0 && !GetEnvironmentVariableA("P3RAW_NOLOADFIX", e, 4);
+        if (g_optLoad) InstallLoadFix();
+        g_optVideoLock = GetPrivateProfileIntA("p3rawinput", "VideoLockFps", 1, ini) != 0;
+        InstallFpsFixes();
+        g_engineServer = engineFactory ? engineFactory("VEngineServer021", nullptr) : nullptr;
+        GetEnvironmentVariableA("P3RAW_TESTCMD", g_testCmd, sizeof g_testCmd - 1);
+        if (g_optBorderless) GoBorderless(g_engineServer);
+        return true;
+    }
+    virtual void Unload() {
+        if (g_origBik) Log("Video fix: %u updates done, %u skipped", g_bikDone, g_bikSkipped);
+        if (g_optExit) { DetachFontRegenerator(); InstallExitFix(); }
+        RemoveHooks();
+    }
+    virtual void Pause() {}
+    virtual void UnPause() {}
+    virtual const char* GetPluginDescription() { return "Postal III Raw Input + 4 GB patch"; }
+    virtual void LevelInit(const char* map) { if (g_optExit) InstallVideoFix(); InstallFpsFixes(); Log("Map: %s", map ? map : "?"); PrepareShadows(map); }
+    virtual void ServerActivate(void*, int, int) {}
+    virtual void GameFrame(bool) {
+        RunShadows(g_engineServer);
+        if (g_optBorderless) RemoveFrame();
+        static int n, step; static DWORD next; static bool move = GetEnvironmentVariableA("P3RAW_TESTMOVE", nullptr, 0) != 0;
+        if (move && !g_testCmd[0] && g_engineServer && GetTickCount() >= next) {      // tests: walk and turn around
+            static const char* const steps[] = { "-right;-back;+forward;+left\n", "-left;+right\n", "-forward;+back\n", "-right;+left\n" };
+            if (next) ((void(__fastcall*)(void*, void*, const char*))(*(void***)g_engineServer)[36])(g_engineServer, nullptr, steps[step++ & 3]);
+            next = GetTickCount() + (next ? 2500 : 12000);
+        }
+        static char seq[900]; static char* at = GetEnvironmentVariableA("P3RAW_TESTSEQ", seq, sizeof seq) ? seq : nullptr; static DWORD due;
+        if (at && !g_testCmd[0] && g_engineServer && GetTickCount() >= due) {         // tests: "cmd|cmd|..." one every 4 s, 12 s after loading starts
+            if (due) {
+                char* e = strchr(at, '|'); if (e) *e = 0;
+                char line[900]; _snprintf_s(line, _TRUNCATE, "%s\n", at); Log("Step %s", at); at = e ? e + 1 : nullptr;
+                ((void(__fastcall*)(void*, void*, const char*))(*(void***)g_engineServer)[36])(g_engineServer, nullptr, line);
+            }
+            due = GetTickCount() + (due ? 4000 : 12000);
+        }
+        if (!g_testCmd[0] || ++n < 200 || !g_engineServer) return;
+        strcat_s(g_testCmd, "\n");
+        ((void(__fastcall*)(void*, void*, const char*))(*(void***)g_engineServer)[36])(g_engineServer, nullptr, g_testCmd);
+        g_testCmd[0] = 0;
+    }
+    virtual void LevelShutdown() {}
+    virtual void ClientActive(void*) {}
+    virtual void ClientDisconnect(void*) {}
+    virtual void ClientPutInServer(void*, const char*) {}
+    virtual void SetCommandClient(int) {}
+    virtual void ClientSettingsChanged(void*) {}
+    virtual int ClientConnect(bool*, void*, const char*, const char*, char*, int) { return 0; }
+    virtual int ClientCommand(void*, const void*) { return 0; }
+    virtual int NetworkIDValidated(const char*, const char*) { return 0; }
+    virtual void OnQueryCvarValueFinished(int, void*, int, const char*, const char*) {}
+};
+static Plugin g_plugin;
+
+extern "C" __declspec(dllexport) void* CreateInterface(const char* name, int* ret) {
+    bool ok = name && !strcmp(name, "ISERVERPLUGINCALLBACKS002");
+    if (ret) *ret = ok ? 0 : 1;
+    return ok ? &g_plugin : nullptr;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD why, void*) {
+    if (why == DLL_PROCESS_ATTACH) {
+        g_self = h; DisableThreadLibraryCalls(h);
+        GetModuleFileNameA(h, g_dir, MAX_PATH);
+        if (char* s = strrchr(g_dir, '\\')) *s = 0;
+    }
+    return TRUE;
+}
