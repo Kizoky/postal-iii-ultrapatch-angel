@@ -1,8 +1,8 @@
-// FrankPatch (p3rawinput.dll) - input, crash, frame rate and visual fixes for Postal III Ultrapatch Angel.
-// Loaded by the engine as a server plugin through p3/addons/p3rawinput.vdf. Everything is patched in
-// memory after checking the code; unknown code is left alone. Settings: p3rawinput.ini.
+// FrankPatch (frankpatch.dll) - input, crash, frame rate and visual fixes for Postal III Ultrapatch Angel.
+// Loaded by the engine as a server plugin through p3/addons/frankpatch.vdf. Everything is patched in
+// memory after checking the code; unknown code is left alone. Settings: frankpatch.ini.
 //
-// The P3RAW_* environment variables are only there for automated tests.
+// The FRANKPATCH_* environment variables are only there for automated tests.
 #define WIN32_LEAN_AND_MEAN
 #include <stdlib.h>
 #include <math.h>
@@ -24,7 +24,7 @@ static bool g_optRaw = true, g_optSkip = true, g_optLaa = true;
 static void Log(const char* fmt, ...) {
     char path[MAX_PATH + 32], line[1024];
     va_list a; va_start(a, fmt); _vsnprintf_s(line, _TRUNCATE, fmt, a); va_end(a);
-    _snprintf_s(path, _TRUNCATE, "%s\\p3rawinput.log", g_dir);
+    _snprintf_s(path, _TRUNCATE, "%s\\frankpatch.log", g_dir);
     FILE* f = nullptr;
     if (fopen_s(&f, path, "a") == 0 && f) { fprintf(f, "%s\n", line); fclose(f); }
 }
@@ -133,7 +133,7 @@ static bool g_batch = true;
 
 static DWORD WINAPI RawThread(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    HWND w = CreateWindowExA(0, "STATIC", "p3rawinput", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    HWND w = CreateWindowExA(0, "STATIC", "frankpatch", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
     RAWINPUTDEVICE d = { 1, 2, RIDEV_INPUTSINK, w };
     if (!w || !RegisterRawInputDevices(&d, 1, sizeof d)) {
         Log("ERROR: raw input registration failed (%lu)", GetLastError());
@@ -176,8 +176,8 @@ static void** g_peekSlots[2];
 static bool g_hooked;
 static VirtualCursor g_cur;
 
-// Diagnostics (env P3RAW_MEASURE=1): one CSV line per frame while looking around.
-// P3RAW_PASSTHROUGH=1 keeps the original mouse path so both can be compared.
+// Diagnostics (env FRANKPATCH_MEASURE=1): one CSV line per frame while looking around.
+// FRANKPATCH_PASSTHROUGH=1 keeps the original mouse path so both can be compared.
 static bool g_measure, g_pass, g_newPump;
 static LARGE_INTEGER g_qpf; static FILE* g_csv;
 static double g_prevFrame, g_pumpMs, g_pumpStart; static uint32_t g_prevRx, g_prevEv; static int g_delivered, g_msgs;
@@ -188,7 +188,7 @@ static void MeasureFrame() {
     if (!g_measure || !g_newPump) return;
     g_newPump = false;
     if (!g_csv) {
-        char p[MAX_PATH + 32]; _snprintf_s(p, _TRUNCATE, "%s\\p3rawinput_frames.csv", g_dir);
+        char p[MAX_PATH + 32]; _snprintf_s(p, _TRUNCATE, "%s\\frankpatch_frames.csv", g_dir);
         g_csv = _fsopen(p, "w", _SH_DENYWR);   // readable while the game runs
         if (!g_csv) { g_measure = false; return; }
         setvbuf(g_csv, nullptr, _IOFBF, 1 << 16);
@@ -233,8 +233,8 @@ static void __fastcall HookSet(void* self, void* edx, int x, int y) {
 }
 
 // Diagnostics (ini Profile=1): samples the main thread's stack, densely while a frame is
-// slow, and writes module+offset lists to p3rawinput_profile.txt.
-static bool g_ab;   // tests: P3RAW_AB=1 switches the frame rate fixes off and on every 0.5 s
+// slow, and writes module+offset lists to frankpatch_profile.txt.
+static bool g_ab;   // tests: FRANKPATCH_AB=1 switches the frame rate fixes off and on every 0.5 s
 static bool AbOff() { return g_ab && (GetTickCount() / 500 & 1); }
 // Profile=2: frame times only, no stack samples
 static bool g_profile, g_timesOnly; static std::atomic<uint32_t> g_frameNo{0}; static std::atomic<double> g_frameT{0};
@@ -259,7 +259,7 @@ static DWORD WINAPI ProfileThread(void*) {
     enum { kMax = 200, kWords = 1500 };
     static DWORD st[kMax][kWords]; static int cnt[kMax]; static double at[kMax]; int have = 0; uint32_t cur = 0;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    char path[MAX_PATH + 32]; _snprintf_s(path, _TRUNCATE, "%s\\p3rawinput_profile.txt", g_dir);
+    char path[MAX_PATH + 32]; _snprintf_s(path, _TRUNCATE, "%s\\frankpatch_profile.txt", g_dir);
     FILE* f = _fsopen(path, "w", _SH_DENYWR); if (!f) return 0;
     setvbuf(f, nullptr, _IOFBF, 1 << 20);
     uint32_t last = 0; double flushed = 0;
@@ -446,7 +446,7 @@ static void CheckLaa() {
 // there is just no menu entry for it. Alt+Tab then no longer resets the graphics device.
 static bool g_optBorderless = true, g_optExit = true;
 
-static void* g_engineServer; static char g_testCmd[600];   // tests: P3RAW_TESTCMD runs once, some frames after the menu is up
+static void* g_engineServer; static char g_testCmd[600];   // tests: FRANKPATCH_TESTCMD runs once, some frames after the menu is up
 
 static void GoBorderless(void* engineServer) {
     void** vt = engineServer ? *(void***)engineServer : nullptr;
@@ -993,66 +993,234 @@ static void InstallLoadFix() {
     Log("Load fix: ON");
 }
 
+// ---------------------------------------------------------------- HUD size
+// Ammo, health, the objective list and mission messages have fixed sizes in pixels, so they shrink
+// as the resolution grows. Multiply their layouts right after the game has read them from disk,
+// and rebuild their fonts to match. The files themselves are never changed.
+static bool g_optHud = true; static int g_hudPercent = 100; static float g_hudScale = 1;
+typedef bool(__fastcall* KvLoadFn)(void*, void*, void*, const char*, const char*);
+typedef BYTE*(__fastcall* KvFindFn)(void*, void*, const char*, bool);
+typedef void(__fastcall* KvSetFn)(void*, void*, const char*, const char*);
+static KvLoadFn g_kvLoad; static KvFindFn g_kvFind; static KvSetFn g_kvSet;
+static BYTE *g_hudLogVars, *g_hudFindLog; static void *g_hudLogResize, *g_hudInfoResize;
+
+static void ScalePanel(BYTE* panel) {                    // one panel block of a .res file
+    static const char* const keys[] = { "xpos", "ypos", "wide", "tall", "border_thickness", "SpaceBetweenElements" };
+    for (const char* k : keys) {
+        BYTE* v = g_kvFind(panel, nullptr, k, false); char pre[2] = {}, out[32]; long n;
+        if (!v) continue;
+        if (v[16] == 2) n = *(int*)(v + 12);                                      // stored as a number
+        else {
+            const char* s = v[16] == 1 ? *(const char**)(v + 4) : nullptr; char* e;
+            if (!s || !*s) continue;
+            if (isalpha((BYTE)*s)) pre[0] = *s++;                                 // r = from the right, c = from the centre, f = fill
+            n = strtol(s, &e, 10); if (e == s) continue;
+        }
+        _snprintf_s(out, _TRUNCATE, "%s%d", pre, (int)floorf(n * g_hudScale + 0.5f));
+        g_kvSet(panel, nullptr, k, out);
+    }
+}
+
+static bool __fastcall HookKvLoad(void* kv, void* edx, void* fs, const char* name, const char* path) {
+    bool ok = g_kvLoad(kv, edx, fs, name, path);
+    if (!ok || !name || g_hudScale == 1) return ok;
+    const char* f = name; for (const char* p = name; *p; ++p) if (*p == '/' || *p == '\\') f = p + 1;
+    static const char* const whole[] = { "MissionLog.res", "MissionBriefing.res", "HudPlayerInfo.res", "HudPlayerInfo.res.tmp", "BarsHolder.res", "WeaponKeyHint.res" };
+    static const char* const parts[] = { "HudPlayerInfo", "P3MissionChannel", "GeneralMessageChannel", "NPCMessageChannel", "NotifyIcon" };
+    size_t n = strlen(f); bool all = n > 15 && !_stricmp(f + n - 15, "HealthPanel.res");
+    for (const char* w : whole) all |= !_stricmp(f, w);
+    if (all) for (BYTE* p = *(BYTE**)((BYTE*)kv + 24); p; p = *(BYTE**)(p + 20)) ScalePanel(p);
+    else if (!_stricmp(f, "HudLayout.res") || !_stricmp(f, "HudLayout.res.tmp"))
+        for (const char* w : parts) if (BYTE* p = g_kvFind(kv, nullptr, w, false)) ScalePanel(p);
+    return ok;
+}
+
+struct HudFont { const char *file, *tag, *font; unsigned id; int real; };
+static HudFont g_hudFonts[] = {
+    { "Resource/UI/HUD/MissionLogScheme.res", "MissionLogScheme", "MissionLogSmall" }, { "Resource/UI/HUD/MissionLogScheme.res", "MissionLogScheme", "MissionLogBig" },
+    { "Resource/UI/HUD/PlayerInfoScheme.res", "PlayerInfoScheme", "piLarge" }, { "Resource/UI/HUD/PlayerInfoScheme.res", "PlayerInfoScheme", "piMedium" },
+    { "Resource/UI/HUD/MissionBriefScheme.res", "MissionBriefScheme", "BriefFont" }, { "Resource/UI/HUD/MissionBriefScheme.res", "MissionBriefScheme", "WeaponKeyHintFont" },
+    { "resource/ClientScheme.res", "ClientScheme", "p3_message" }, { "resource/ClientScheme.res", "ClientScheme", "p3_message_shadow" } };
+
+static bool FontKey(const char* b, const char* e, const char* key, char* out, size_t n) {
+    for (const char* p = b; p < e;) {
+        const char* l = p; while (p < e && *p != '\n') ++p; ++p;
+        char k[64], v[64];
+        if (sscanf_s(l, " \"%63[^\"]\" \"%63[^\"]\"", k, 64, v, 64) == 2 && !_stricmp(k, key)) { strcpy_s(out, n, v); return true; }
+    }
+    return false;
+}
+
+// Asking for a scheme by its file name resets every font in it, so this has to be done for all fonts first.
+static void FindHudFont(HudFont& h, void* sm, void** mv) {
+    unsigned scheme = ((unsigned(__fastcall*)(void*, void*, const char*, const char*))mv[1])(sm, nullptr, h.file, h.tag);
+    void* s = ((void*(__fastcall*)(void*, void*, unsigned))mv[8])(sm, nullptr, scheme);
+    h.id = s ? ((unsigned(__fastcall*)(void*, void*, const char*, bool))(*(void***)s)[3])(s, nullptr, h.font, false) : 0;
+}
+
+static void SetHudFont(HudFont& h, void* sur, void** sv) {
+    static char buf[65536]; char path[MAX_PATH], q[64], v[64]; FILE* f = nullptr;
+    _snprintf_s(path, _TRUNCATE, "%s\\..\\%s", g_dir, h.file);
+    if (fopen_s(&f, path, "rb") || !f) return;
+    buf[fread(buf, 1, sizeof buf - 1, f)] = 0; fclose(f);
+    _snprintf_s(q, _TRUNCATE, "\"%s\"", h.font);
+    const char *b = strstr(buf, q), *e = b ? strchr(b, '}') : nullptr; char face[64];
+    if (!e || !FontKey(b, e, "name", face, sizeof face) || !FontKey(b, e, "tall", v, sizeof v)) return;
+    int tall = atoi(v), weight = FontKey(b, e, "weight", v, sizeof v) ? atoi(v) : 0, blur = FontKey(b, e, "blur", v, sizeof v) ? atoi(v) : 0, flags = 0;
+    static const struct { const char* k; int bit; } fl[] = { { "italic", 1 }, { "underline", 2 }, { "antialias", 0x10 }, { "dropshadow", 0x80 }, { "additive", 0x100 }, { "outline", 0x200 }, { "custom", 0x400 } };
+    for (auto& x : fl) if (FontKey(b, e, x.k, v, sizeof v) && atoi(v)) flags |= x.bit;
+    ((bool(__fastcall*)(void*, void*, unsigned, const char*, int, int, int, int, int, int, int))sv[65])(sur, nullptr, h.id, face, (int)(tall * g_hudScale + 0.5f), weight, (int)(blur * g_hudScale + 0.5f), 0, flags, 0, 0);
+    h.real = ((int(__fastcall*)(void*, void*, unsigned))sv[67])(sur, nullptr, h.id);
+}
+
+static void RunHud() {                                   // game thread; also follows later changes of the resolution
+    static DWORD next; static int lastH, base[5]; static bool known; static HWND wnd;
+    if (!g_kvLoad || GetTickCount() < next) return;
+    next = GetTickCount() + 500;
+    if (!wnd || !IsWindow(wnd)) wnd = FindWindowA("Valve001", nullptr);
+    DWORD pid = 0; RECT r; if (wnd) GetWindowThreadProcessId(wnd, &pid);
+    if (pid != GetCurrentProcessId() || IsIconic(wnd) || !GetClientRect(wnd, &r) || r.bottom < 200) return;
+    HMODULE sh = GetModuleHandleA("vguimatsurface.dll"), vh = GetModuleHandleA("vgui2.dll");
+    void *sur = Interface(sh, "VGUI_Surface030"), *sm = Interface(vh, "VGUI_Scheme010"), *ip = Interface(vh, "VGUI_Panel009");
+    if (!sur || !sm || !ip) return;
+    void **sv = *(void***)sur, **mv = *(void***)sm;
+    if (!Inside(sh, sv[65]) || !Inside(sh, sv[67]) || !Inside(vh, mv[1]) || !Inside(vh, mv[8])) return;
+    bool fresh = lastH != r.bottom;
+    auto find = (BYTE*(__fastcall*)(void*, void*, const char*))(g_hudFindLog + 18 + *(int*)(g_hudFindLog + 14)); void* hud = *(void**)(g_hudFindLog + 9);
+    BYTE *el = find(hud, nullptr, "CHudMissionLog"), *log = el ? el - 0x160 : nullptr, *rs = (BYTE*)g_hudLogResize;
+    if (known && !fresh && log && (*(void***)log)[178] == rs)                       // the game loaded the list again after us (it does so when the video mode changes)
+        if (BYTE* back = *(BYTE**)(log + 0x1CC)) fresh = ((int(__fastcall*)(void*, void*, unsigned))(*(void***)ip)[9])(ip, nullptr, *(unsigned*)(back + 0x48)) != -1;    // GetZPos
+    if (fresh) {
+        float s = r.bottom / 1080.0f; g_hudScale = (s > 1 ? s : 1) * g_hudPercent / 100;
+        if (!lastH && g_hudScale == 1) { lastH = r.bottom; return; }
+    }
+    if (fresh) for (HudFont& h : g_hudFonts) FindHudFont(h, sm, mv);
+    for (HudFont& h : g_hudFonts)                        // the engine rebuilds all fonts in their old size when the video mode changes
+        if (h.id && (fresh || (g_hudScale != 1 && ((int(__fastcall*)(void*, void*, unsigned))sv[67])(sur, nullptr, h.id) != h.real))) SetHudFont(h, sur, sv);
+    if (!fresh) return;
+    static const int at[5] = { 7, 28, 47, 61, 75 };      // offsets and row size of the objective list are console variables
+    for (int i = 0; i < 5; ++i) {
+        BYTE* var = **(BYTE***)(g_hudLogVars + at[i]); if (!var) continue;
+        if (!known) base[i] = *(int*)(var + 0x30);         // the original sizes, whatever resolution the game started in
+        *(int*)(var + 0x30) = (int)floorf(base[i] * g_hudScale + 0.5f); *(float*)(var + 0x2C) = (float)*(int*)(var + 0x30);
+    }
+    known = true;
+    // Objective list: the same steps as in its constructor. (Its own resize function leaves it open and out of step.)
+    if (log && (*(void***)log)[178] == rs) {
+        typedef void(__fastcall* PanelFn)(void*, void*);
+        void** lv = *(void***)log; int w = 0, h = 0;
+        ((void(__fastcall*)(void*, void*, const char*, const char*, void*, void*))lv[195])(log, nullptr, *(const char**)(rs + 0x28), nullptr, nullptr, nullptr);    // LoadControlSettings
+        ((PanelFn)(rs + 0x39 + *(int*)(rs + 0x35)))(log, nullptr);                 // rows
+        ((PanelFn)(rs + 0x40 + *(int*)(rs + 0x3C)))(log, nullptr);                 // layout
+        if (BYTE* back = *(BYTE**)(log + 0x1CC))                                   // loading again puts the dark background over the rows: SetZPos
+            ((void(__fastcall*)(void*, void*, unsigned, int))(*(void***)ip)[8])(ip, nullptr, *(unsigned*)(back + 0x48), -1);
+        ((void(__fastcall*)(void*, void*, unsigned, int&, int&))(*(void***)ip)[5])(ip, nullptr, *(unsigned*)(log + 0x48), w, h);
+        int& state = *(int*)(log + 0x198); bool open = state == 1 || state == 2;
+        *(int*)(log + 0x1A0) = r.right; *(int*)(log + 0x19C) = r.right - w + (int)(20 * g_hudScale + 0.5f);     // x when hidden / shown
+        *(float*)(log + 0x1A4) = (float)(open ? *(int*)(log + 0x19C) : r.right);
+        if (open) state = 2; else { state = 0; ((void(__fastcall*)(void*, void*, bool))lv[31])(log, nullptr, false); }      // SetVisible
+    } else Log("HUD size: objective list not recognised");
+    // Ammo and health: its resize function also looks up its parts again (the game's own reload switch keeps pointers to deleted ones and crashes).
+    el = find(hud, nullptr, "CHudPlayerInfo"); void* rz = el ? (*(void***)(el + 0x2C))[178] : nullptr;
+    if (rz && !memcmp(rz, g_hudInfoResize, 12) && !_stricmp(*(const char**)((BYTE*)rz + 12), "Resource/UI/HUD/HudPlayerInfo.res"))
+        ((void(__fastcall*)(void*, void*, int, int))rz)(el + 0x2C, nullptr, r.right, r.bottom);
+    else Log("HUD size: ammo panel not recognised");
+    if (g_engineServer) ((void(__fastcall*)(void*, void*, const char*))(*(void***)g_engineServer)[36])(g_engineServer, nullptr, "hud_reloadscheme\n");   // reads HudLayout.res again
+    lastH = r.bottom;
+    Log("HUD size: %.0f%% (%ldx%ld)", g_hudScale * 100, r.right, r.bottom);
+}
+
+static void InstallHudFix() {
+    static bool done; HMODULE cl = GetModuleHandleA("client.dll"); int h[5]; DWORD old;
+    if (done || !cl) return;
+    done = true;
+    BYTE* load = FindCode(cl, "\x68????\x57\x50\x8B\xCB\xE8????\x84\xC0\x75?\xA1????\x85\xC0\x74?\x83\xC0\x04\xEB?\x33\xC0\x55\x57\x50\x8B\xCB\xE8????\x84\xC0", "x????xxxxx????xxx?x????xxx?xxxx?xxxxxxxx????xx", &h[0]);
+    BYTE* set = FindCode(cl, "\x8B\x44\x24\x04\x56\x6A\x01\x50\xE8????\x8B\xF0\x85\xF6\x74?\x8B\x4E\x04\x53\x57\x51\xE8", "xxxxxxxxx????xxxxx?xxxxxxx", &h[1]);
+    g_hudLogVars = FindCode(cl, "\x55\x8B\xEC\x83\xEC\x08\xA1????\x53\x56\x8B\xF1\x8B\x40\x30\x57\x6A\x01\x89\x86\xB0\x01\x00\x00\xA1????\x68????\x8B\x40\x30\x89\x86\xB4\x01\x00\x00\xA1????\x8B\x40\x30\x89\x86\xB8\x01\x00\x00\xA1????\x8B\x40\x30\x89\x86\xBC\x01\x00\x00\xA1????\x8B\x40\x30\x89\x86\xC0\x01\x00\x00",
+        "xxxxxxx????xxxxxxxxxxxxxxxxx????x????xxxxxxxxxx????xxxxxxxxxx????xxxxxxxxxx????xxxxxxxxx", &h[2]);
+    g_hudInfoResize = FindCode(cl, "\x56\x8B\xF1\x6A\x00\x6A\x00\x6A\x00\x8B\x06\x68????\xFF\x90\x0C\x03\x00\x00\x6A\x00\x68????\x68????\x6A\x00\x6A\x00\x68????\x8B\xCE\xE8", "xxxxxxxxxxxx????xxxxxxxxx????x????xxxxx????xxx", &h[3]);
+    g_hudLogResize = FindCode(cl, "\x55\x8B\xEC\x56\x8B\xF1\x6A\x00\x8B\x06\xFF\x90\x08\x02\x00\x00\xFF\x75\x0C\x8B\xCE\xFF\x75\x08\xE8????\x8B\x06\x8B\xCE\x6A\x00\x6A\x00\x6A\x00\x68????\xFF\x90\x0C\x03\x00\x00", "xxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxx????xxxxxx", &h[4]);
+    BYTE* b = (BYTE*)cl; auto sec = IMAGE_FIRST_SECTION((IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew)); int logs = 0;
+    for (BYTE *p = b + sec->VirtualAddress, *e = p + sec->Misc.VirtualSize - 64; p < e; ++p)       // the function that looks up "CHudMissionLog" and passes an argument on
+        if (p[0] == 0x55 && p[3] == 0x68 && p[8] == 0xB9 && p[13] == 0xE8 && !memcmp(p + 18, "\x85\xC0\x74", 3) && !memcmp(p + 22, "\xFF\x75\x08\x8D\x88\xA0\xFE\xFF\xFF", 9)
+            && Inside(cl, *(void**)(p + 4)) && !strcmp(*(const char**)(p + 4), "CHudMissionLog")) { g_hudFindLog = p; ++logs; }   // (two equivalent ones)
+    if (h[0] != 1 || h[1] != 1 || h[2] != 1 || !h[3] || h[4] != 1 || !logs || ((BYTE*)g_hudLogResize)[0x34] != 0xE8 || ((BYTE*)g_hudLogResize)[0x3B] != 0xE8 || !VirtualProtect(load, 48, PAGE_EXECUTE_READWRITE, &old)) {
+        Log("HUD size: code not recognised (%d %d %d %d %d %d), skipped", h[0], h[1], h[2], h[3], h[4], logs); return; }
+    g_kvFind = (KvFindFn)(set + 13 + *(int*)(set + 9)); g_kvSet = (KvSetFn)set;
+    g_kvLoad = (KvLoadFn)(load + 14 + *(int*)(load + 10));
+    *(int*)(load + 10) = (int)((BYTE*)HookKvLoad - (load + 14)); *(int*)(load + 40) = (int)((BYTE*)HookKvLoad - (load + 44));
+    VirtualProtect(load, 48, old, &old); FlushInstructionCache(GetCurrentProcess(), load, 48); PinSelf();
+    Log("HUD size: ON");
+}
+
 // ---------------------------------------------------------------- engine plugin (ISERVERPLUGINCALLBACKS002)
 class Plugin {
+    bool m_off = false;
 public:
     virtual bool Load(void* (*engineFactory)(const char*, int*), void*) {
         char log[MAX_PATH + 32], ini[MAX_PATH + 32];
-        _snprintf_s(log, _TRUNCATE, "%s\\p3rawinput.log", g_dir); DeleteFileA(log);
-        _snprintf_s(ini, _TRUNCATE, "%s\\p3rawinput.ini", g_dir);
-        g_optRaw  = GetPrivateProfileIntA("p3rawinput", "RawInput", 1, ini) != 0;
-        g_optSkip = GetPrivateProfileIntA("p3rawinput", "SkipMouseMessages", 1, ini) != 0;
-        g_noLegacy = GetPrivateProfileIntA("p3rawinput", "NoLegacyMouse", 1, ini) != 0;
-        g_optLaa  = GetPrivateProfileIntA("p3rawinput", "Patch4GB", 1, ini) != 0;
-        char e[4]; g_measure = GetEnvironmentVariableA("P3RAW_MEASURE", e, 4) != 0;
-        g_pass = g_measure && GetEnvironmentVariableA("P3RAW_PASSTHROUGH", e, 4) != 0;
-        if (g_measure) { g_batch = !GetEnvironmentVariableA("P3RAW_NOBATCH", e, 4); if (g_pass) g_noLegacy = false; }
-        g_testOnly = GetEnvironmentVariableA("P3RAW_TESTONLY", e, 4) != 0;
-        if (GetPrivateProfileIntA("p3rawinput", "Measure", 0, ini)) g_measure = true;
-        g_optBorderless = GetPrivateProfileIntA("p3rawinput", "Borderless", 1, ini) != 0;
-        g_optExit = GetPrivateProfileIntA("p3rawinput", "ExitFix", 1, ini) != 0;
-        g_ab = GetEnvironmentVariableA("P3RAW_AB", e, 4) != 0;
-        g_profile = GetPrivateProfileIntA("p3rawinput", "Profile", 0, ini) != 0;
-        g_timesOnly = GetPrivateProfileIntA("p3rawinput", "Profile", 0, ini) == 2;
+        _snprintf_s(log, _TRUNCATE, "%s\\frankpatch.log", g_dir); DeleteFileA(log);
+        _snprintf_s(ini, _TRUNCATE, "%s\\p3rawinput.vdf", g_dir);                 // version 1.0.0 had this name; never patch twice
+        if (GetFileAttributesA(ini) != INVALID_FILE_ATTRIBUTES) { Log("OFF: the old version is still installed. Delete the p3rawinput.* files from this folder."); m_off = true; return false; }
+        _snprintf_s(ini, _TRUNCATE, "%s\\frankpatch.ini", g_dir);
+        g_optRaw  = GetPrivateProfileIntA("frankpatch", "RawInput", 1, ini) != 0;
+        g_optSkip = GetPrivateProfileIntA("frankpatch", "SkipMouseMessages", 1, ini) != 0;
+        g_noLegacy = GetPrivateProfileIntA("frankpatch", "NoLegacyMouse", 1, ini) != 0;
+        g_optLaa  = GetPrivateProfileIntA("frankpatch", "Patch4GB", 1, ini) != 0;
+        char e[4]; g_measure = GetEnvironmentVariableA("FRANKPATCH_MEASURE", e, 4) != 0;
+        g_pass = g_measure && GetEnvironmentVariableA("FRANKPATCH_PASSTHROUGH", e, 4) != 0;
+        if (g_measure) { g_batch = !GetEnvironmentVariableA("FRANKPATCH_NOBATCH", e, 4); if (g_pass) g_noLegacy = false; }
+        g_testOnly = GetEnvironmentVariableA("FRANKPATCH_TESTONLY", e, 4) != 0;
+        if (GetPrivateProfileIntA("frankpatch", "Measure", 0, ini)) g_measure = true;
+        g_optBorderless = GetPrivateProfileIntA("frankpatch", "Borderless", 1, ini) != 0;
+        g_optExit = GetPrivateProfileIntA("frankpatch", "ExitFix", 1, ini) != 0;
+        g_ab = GetEnvironmentVariableA("FRANKPATCH_AB", e, 4) != 0;
+        g_profile = GetPrivateProfileIntA("frankpatch", "Profile", 0, ini) != 0;
+        g_timesOnly = GetPrivateProfileIntA("frankpatch", "Profile", 0, ini) == 2;
         CheckLaa();
         InstallHooks();
         if (g_optExit) InstallVideoFix();
-        g_optMenuScan = GetPrivateProfileIntA("p3rawinput", "MenuScanFix", 1, ini) != 0;
-        g_optVideoFps = GetPrivateProfileIntA("p3rawinput", "VideoMaxFps", 30, ini);
-        g_optShadows = GetPrivateProfileIntA("p3rawinput", "DynamicShadows", 1, ini) != 0 && !GetEnvironmentVariableA("P3RAW_NOSHADOWS", e, 4);
-        g_optCoat = GetPrivateProfileIntA("p3rawinput", "CoatFix", 1, ini) != 0; g_coatRadius = GetPrivateProfileIntA("p3rawinput", "CoatRadius", 150, ini);
-        if (GetEnvironmentVariableA("P3RAW_NOCOAT", e, 4)) g_optCoat = false;
-        { char cr[8]; if (GetEnvironmentVariableA("P3RAW_COATR", cr, 8)) g_coatRadius = (int)strtol(cr, nullptr, 10); }
+        g_optMenuScan = GetPrivateProfileIntA("frankpatch", "MenuScanFix", 1, ini) != 0;
+        g_optVideoFps = GetPrivateProfileIntA("frankpatch", "VideoMaxFps", 30, ini);
+        g_optShadows = GetPrivateProfileIntA("frankpatch", "DynamicShadows", 1, ini) != 0 && !GetEnvironmentVariableA("FRANKPATCH_NOSHADOWS", e, 4);
+        g_optCoat = GetPrivateProfileIntA("frankpatch", "CoatFix", 1, ini) != 0; g_coatRadius = GetPrivateProfileIntA("frankpatch", "CoatRadius", 150, ini);
+        if (GetEnvironmentVariableA("FRANKPATCH_NOCOAT", e, 4)) g_optCoat = false;
+        { char cr[8]; if (GetEnvironmentVariableA("FRANKPATCH_COATR", cr, 8)) g_coatRadius = (int)strtol(cr, nullptr, 10); }
         if (g_optCoat) InstallCoatFix();
-        g_optLoad = GetPrivateProfileIntA("p3rawinput", "LoadFix", 1, ini) != 0 && !GetEnvironmentVariableA("P3RAW_NOLOADFIX", e, 4);
+        g_optLoad = GetPrivateProfileIntA("frankpatch", "LoadFix", 1, ini) != 0 && !GetEnvironmentVariableA("FRANKPATCH_NOLOADFIX", e, 4);
         if (g_optLoad) InstallLoadFix();
-        g_optVideoLock = GetPrivateProfileIntA("p3rawinput", "VideoLockFps", 1, ini) != 0;
+        g_optHud = GetPrivateProfileIntA("frankpatch", "HudScaleFix", 1, ini) != 0 && !GetEnvironmentVariableA("FRANKPATCH_NOHUD", e, 4);
+        g_hudPercent = GetPrivateProfileIntA("frankpatch", "HudScale", 100, ini); if (g_hudPercent < 50 || g_hudPercent > 300) g_hudPercent = 100;
+        if (g_optHud) InstallHudFix();
+        g_optVideoLock = GetPrivateProfileIntA("frankpatch", "VideoLockFps", 1, ini) != 0;
         InstallFpsFixes();
         g_engineServer = engineFactory ? engineFactory("VEngineServer021", nullptr) : nullptr;
-        GetEnvironmentVariableA("P3RAW_TESTCMD", g_testCmd, sizeof g_testCmd - 1);
+        GetEnvironmentVariableA("FRANKPATCH_TESTCMD", g_testCmd, sizeof g_testCmd - 1);
         if (g_optBorderless) GoBorderless(g_engineServer);
         return true;
     }
     virtual void Unload() {
+        if (m_off) return;
         if (g_origBik) Log("Video fix: %u updates done, %u skipped", g_bikDone, g_bikSkipped);
         if (g_optExit) { DetachFontRegenerator(); InstallExitFix(); }
         RemoveHooks();
     }
     virtual void Pause() {}
     virtual void UnPause() {}
-    virtual const char* GetPluginDescription() { return "Postal III Raw Input + 4 GB patch"; }
+    virtual const char* GetPluginDescription() { return "FrankPatch"; }
     virtual void LevelInit(const char* map) { if (g_optExit) InstallVideoFix(); InstallFpsFixes(); Log("Map: %s", map ? map : "?"); PrepareShadows(map); }
     virtual void ServerActivate(void*, int, int) {}
     virtual void GameFrame(bool) {
         RunShadows(g_engineServer);
+        if (g_optHud) RunHud();
         if (g_optBorderless) RemoveFrame();
-        static int n, step; static DWORD next; static bool move = GetEnvironmentVariableA("P3RAW_TESTMOVE", nullptr, 0) != 0;
+        static int n, step; static DWORD next; static bool move = GetEnvironmentVariableA("FRANKPATCH_TESTMOVE", nullptr, 0) != 0;
         if (move && !g_testCmd[0] && g_engineServer && GetTickCount() >= next) {      // tests: walk and turn around
             static const char* const steps[] = { "-right;-back;+forward;+left\n", "-left;+right\n", "-forward;+back\n", "-right;+left\n" };
             if (next) ((void(__fastcall*)(void*, void*, const char*))(*(void***)g_engineServer)[36])(g_engineServer, nullptr, steps[step++ & 3]);
             next = GetTickCount() + (next ? 2500 : 12000);
         }
-        static char seq[900]; static char* at = GetEnvironmentVariableA("P3RAW_TESTSEQ", seq, sizeof seq) ? seq : nullptr; static DWORD due;
+        static char seq[900]; static char* at = GetEnvironmentVariableA("FRANKPATCH_TESTSEQ", seq, sizeof seq) ? seq : nullptr; static DWORD due;
         if (at && !g_testCmd[0] && g_engineServer && GetTickCount() >= due) {         // tests: "cmd|cmd|..." one every 4 s, 12 s after loading starts
             if (due) {
                 char* e = strchr(at, '|'); if (e) *e = 0;

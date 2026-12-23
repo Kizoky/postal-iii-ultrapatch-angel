@@ -1,14 +1,14 @@
 # FrankPatch
 
-Source of `p3rawinput.dll`, a server plugin with input, crash, frame rate and visual fixes.
+Source of `frankpatch.dll`, a server plugin with input, crash, frame rate, HUD and visual fixes.
 
 - `src/` - the plugin
-- `addon/` - `p3rawinput.vdf` and `p3rawinput.ini`; they go into `p3/addons` next to the DLL
+- `addon/` - `frankpatch.vdf` and `frankpatch.ini`; they go into `p3/addons` next to the DLL
 - `test/` - a small test of the mouse logic, run by `build.bat`
 - `CRASHES.md` - causes of the three crashes, with suggested source fixes
 
 **Build:** open an "x86 Native Tools Command Prompt for VS" in this folder and run `build.bat`. The DLL is written to `out/`.
 
-Every fix can be switched off in `p3rawinput.ini`. `p3/addons/p3rawinput.log` lists which ones are on. Code that is not recognised is left alone.
+Every fix can be switched off in `frankpatch.ini`. `p3/addons/frankpatch.log` lists which ones are on. Code that is not recognised is left alone.
 
 A ready build is at https://github.com/FrankHUN88453/Postal-3-FrankPatch/releases
