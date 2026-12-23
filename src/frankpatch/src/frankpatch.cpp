@@ -19,6 +19,7 @@
 static HMODULE g_self;
 static bool g_testOnly;   // tests: ignore the real mouse, count only injected events
 static char g_dir[MAX_PATH];
+static bool g_optExt = true;
 static bool g_optRaw = true, g_optSkip = true, g_optLaa = true;
 
 static void Log(const char* fmt, ...) {
@@ -969,6 +970,173 @@ static void InstallCoatFix() {
     Log("Coat fix: ON (radius %d%%)", g_coatRadius);
 }
 
+// ---------------------------------------------------------------- impact effects at 75%
+// Bullets and melee weapons leave smoke, chips, sparks and blood that are bigger than the thing that was hit.
+// Their particle systems are shrunk in Client.dll's memory: sizes, speeds and gravity together, so they look the same, only smaller.
+typedef void*(__fastcall* FindParticleFn)(void*, void*, const char*);
+static BYTE* FindParticle(const char* name) {                                    // a particle system's definition, or null
+    static void** manager; static FindParticleFn find; static bool searched; HMODULE cl = GetModuleHandleA("client.dll"); int hits = 0;
+    if (!searched && cl) {
+        searched = true;
+        BYTE* p = FindCode(cl, "\x56\x8B\x74\x24\x08\x85\xF6\x57\x8B\xF9\x75\x07\x5F\x32\xC0\x5E\xC2\x04\x00\xA1\0\0\0\0\x8B\x88\x8C\x00\x00\x00\x56\xE8", "xxxxxxxxxxxxxxxxxxxx????xxxxxxxx", &hits);
+        if (hits == 1) { manager = *(void***)(p + 20); find = (FindParticleFn)(p + 36 + *(int*)(p + 32)); }
+        else Log("Effect sizes: code not recognised (%d), skipped", hits);
+    }
+    return manager && *manager ? (BYTE*)find(*(void**)((BYTE*)*manager + 0x8C), nullptr, name) : nullptr;
+}
+
+static const float kImpactScale = 0.75f; static const int kDefRadius = 0x1D8;     // member of the definition: default radius
+static const char* const kImpactFx[] = {
+    "Concrete_Hit_Chunks", "Concrete_Hit_Splash", "Concrete_Hit_Smoke", "Concrete_Hit_Sparks", "Concrete_Hit_Dust", "Surface_Hit_Glow", "Concrete_Hit_Trace",
+    "Metal_Hit_Smoke", "Metal_Hit_Glow", "Metal_Hit_Splash", "Metal_Hit_Streaks", "Metal_Hit_Streaks_02", "Metal_Hit_CoreGlow",
+    "Dirt_Hit_Dust", "Dust_Hit_Chunks", "Dirt_Hit_Liquid", "Dirt_Hit_SmallDirt", "Dirt_Hit_Core", "Dirt_Hit_Smoke",
+    "Water_Hit_Foam", "Water_Hit_Splash", "Water_Hit_Core", "Water_Hit_Wave", "Water_Hit_Streaks", "Water_Hit_Drops",
+    "Wood_Hit_Chunks", "Wood_Hit_SmallChunks", "Wood_Hit_Smoke", "Wood_Hit_Dust", "Wood_Hit_Trace",
+    "computer_hit_01", "SmallItem_Break_Dust", "Electro_shortcircuit_FX", "Electro_plasm", "Electro_smoke",
+    "Glass_Hit_Splash", "Glass_Hit_Trace", "Glass_Small_Chunks", "Glass_Hit_Dust",
+    "Foliage_Hit_Chunks", "Foliage_Hit_Slosh", "Foliage_Hit_Cloud", "Foliage_Hit_Dust", "Plastic_Hit_Splash", "Plastic_Hit_Dirt", "Plastic_Hit_Chunks",
+    "CarBody_Hit_Paint_Red", "CarBody_Hit_Paint_Blue", "CarBody_Hit_Paint_White", "CarBody_Hit_Glow", "CarBody_Hit_Sparks",
+    "Melee_Hit_Bdrops_01", "Melee_Hit_Bdrops_02", "Melee_Hit_Bdrops_03", "Melee_Hit_Blade_bdrops_01", "Melee_Hit_Blade_bdrops_02", "Melee_Hit_Blade_bdrops_04",
+    "Melee_Hit_Blade_Bsplash_1", "melee_hit_push_Fx", "Blood_Gibs", "Blood_Splash_Cloud", "Hit_BloodSplash_01_a", "Hit_BloodSplash_01_c", "Player_Forearms_Hit_01" };
+
+static int ShrinkParticle(BYTE* def) {
+    HMODULE cl = GetModuleHandleA("client.dll"); int n = 0;
+    auto scale = [&](BYTE* at, int count) { for (int i = 0; i < count; ++i) ((float*)at)[i] *= kImpactScale; n += count; };
+    for (int o = 0x200; o < 0x2B0; o += 4) {                                       // its lists of operators: { items, allocated, grow, count, items }
+        BYTE** items = *(BYTE***)(def + o); int count = *(int*)(def + o + 12);
+        if (!items || ((UINT_PTR)items & 3) || (void*)items != *(void**)(def + o + 16) || count < 1 || count > 32 || *(int*)(def + o + 4) < count) continue;
+        for (int i = 0; i < count; ++i) {
+            BYTE* op = items[i]; if (!op || ((UINT_PTR)op & 3) || !Inside(cl, *(void**)op)) continue;
+            BYTE* info = (*(BYTE***)op)[-1]; if (!Inside(cl, info)) continue;      // the class name, from the run-time type information
+            BYTE* type = *(BYTE**)(info + 12); if (!Inside(cl, type)) continue;
+            const char* c = (const char*)type + 8;
+            if (!strcmp(c, ".?AVC_INIT_RandomRadius@@")) scale(op + 0x2C, 2);                                                  // smallest, biggest
+            else if (!strcmp(c, ".?AVC_INIT_CreateWithinSphere@@")) { scale(op + 0x2C, 2); scale(op + 0x50, 2); scale(op + 0x64, 6); }      // distance, speed, speed per axis
+            else if (!strcmp(c, ".?AVC_OP_BasicMovement@@")) scale(op + 0x2C, 3);                                              // gravity
+            else if (!strcmp(c, ".?AVC_OP_RenderSpritesTrail@@")) scale(op + 0x5C, 2);                                         // longest, shortest trail
+            else if (!strcmp(c, ".?AVC_INIT_RemapScalar@@") && *(int*)(op + 0x30) == 3) scale(op + 0x3C, 2);   // output field 3: radius
+        }
+    }
+    scale(def + kDefRadius, 1);
+    return n;
+}
+
+// Called once a second: the game may read its effect files again, so compare with what was written.
+static void ShrinkImpacts() {
+    const int N = sizeof kImpactFx / sizeof *kImpactFx; static struct { BYTE* def; float radius; } done[N]; static bool off;
+    if (off) return;
+    __try {
+        BYTE* first = FindParticle(kImpactFx[0]);
+        if (!first || (first == done[0].def && *(float*)(first + kDefRadius) == done[0].radius)) return;
+        int systems = 0, values = 0;
+        for (int i = 0; i < N; ++i) {
+            BYTE* def = FindParticle(kImpactFx[i]);
+            if (!def || (def == done[i].def && *(float*)(def + kDefRadius) == done[i].radius)) continue;
+            float r = *(float*)(def + kDefRadius); if (!(r > 0 && r < 1000)) continue;
+            values += ShrinkParticle(def); ++systems; done[i].def = def; done[i].radius = *(float*)(def + kDefRadius);
+        }
+        Log("Impact effects: 75%% of their size (%d effects, %d values)", systems, values);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("Impact effects: unexpected data, stopped"); off = true; }
+}
+
+// ---------------------------------------------------------------- bare-hand punches
+// A punch goes through the same client code as a bullet: the smoke, sparks and splinters of a bullet
+// and the bullet's impact sound are added to the punch sound that the weapon itself plays on every
+// surface. For bare hands both are left out; the punch sound and the mark on the surface stay.
+static const int kPunchDamage = 0x10000080;                                   // the game calls it DMG_KNUCKLE
+typedef void*(__cdecl* ImpactParseFn)(const BYTE*, void*, void*, void*, void*, void*, void*, void*);
+typedef void(__cdecl* ImpactFxFn)(void*, void*, void*, int, int, int);
+typedef void(__cdecl* ImpactSoundFn)(void*, void*, void*, int);
+static ImpactParseFn g_impactParse; static ImpactFxFn g_impactFx; static ImpactSoundFn g_impactSound; static bool g_punch;
+
+static void* __cdecl HookImpactParse(const BYTE* data, void* origin, void* start, void* dir, void* prop, void* material, void* type, void* hitbox) {
+    g_punch = *(const int*)(data + 0x50) == kPunchDamage;                     // CEffectData::m_nDamageType
+    return g_impactParse(data, origin, start, dir, prop, material, type, hitbox);
+}
+static void __cdecl HookImpactFx(void* origin, void* trace, void* dir, int material, int scale, int flags) {
+    if (!g_punch) g_impactFx(origin, trace, dir, material, scale, flags);
+}
+static void __cdecl HookImpactSound(void* entity, void* trace, void* origin, int prop) {
+    if (!g_punch) g_impactSound(entity, trace, origin, prop);
+}
+
+// Hitting a person shows a second effect, "bloodimpact", which the server sends right after it has turned the
+// damage type into effect flags. Remember the type there and do not send the effect for bare hands.
+typedef void(__cdecl* HitFlagsFn)(void*, int);
+typedef void(__cdecl* DispatchFn)(const char*, void*);
+static HitFlagsFn g_hitFlags; static DispatchFn g_dispatchBlood; static bool g_punchedPerson;
+static void __cdecl HookHitFlags(void* victim, int type) { g_hitFlags(victim, type); g_punchedPerson = (type & ~0x400000) == kPunchDamage; }      // the game ignores the same bit
+static void __cdecl HookDispatchBlood(const char* name, void* data) { bool punch = g_punchedPerson; g_punchedPerson = false; if (!punch) g_dispatchBlood(name, data); }
+
+static void InstallPunchPersonFix() {
+    static bool done; HMODULE sv = GetModuleHandleA("server.dll"); int h1 = 0, h2 = 0, calls = 0; DWORD old;
+    if (done || !sv) return;
+    done = true;
+    BYTE* f = FindCode(sv, "\x55\x8B\xEC\x56\x8B\x75\x08\x8B\xCE\x8B\x06\xFF\x90????\x85\xC0\x0F\x85????\x8B\x4D\x0C\x8B\xC1\x25\xFF\xFF\xBF\xFF\x3D\x84\x00\x00\x10",
+                           "xxxxxxxxxxxxx????xxxx????xxxxxxxxxxxxxxx", &h1);
+    BYTE* d = FindCode(sv, "\x8D\x45\xA0\x50\x68????\xC7\x05????\x00\x00\x00\x00\xF3\x0F\x11\x45\xD8\xE8????\x83\xC4\x08", "xxxxx????xx????xxxxxxxxxx????xxx", &h2);
+    if (h1 != 1 || h2 != 1 || !Inside(sv, *(void**)(d + 5)) || strcmp(*(char**)(d + 5), "bloodimpact")) { Log("Punch effects on people: code not recognised (%d %d), skipped", h1, h2); return; }
+    auto redirect = [&](BYTE* call, void* to) { if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old)) return; *(int*)(call + 1) = (int)((BYTE*)to - (call + 5)); VirtualProtect(call, 5, old, &old); };
+    g_hitFlags = (HitFlagsFn)f; g_dispatchBlood = (DispatchFn)(d + 29 + *(int*)(d + 25));
+    BYTE* b = (BYTE*)sv; auto sec = IMAGE_FIRST_SECTION((IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew));
+    PinSelf();
+    for (BYTE *p = b + sec->VirtualAddress, *e = p + sec->Misc.VirtualSize - 8; p < e; ++p)
+        if (*p == 0xE8 && p + 5 + *(int*)(p + 1) == f) { redirect(p, (void*)HookHitFlags); ++calls; }
+    redirect(d + 24, (void*)HookDispatchBlood); FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+    Log("Punch effects on people: OFF (%d places)", calls);
+}
+
+static void InstallPunchFix() {
+    InstallPunchPersonFix();
+    HMODULE cl = GetModuleHandleA("client.dll"); int hits = 0; DWORD old;
+    if (!cl) return;
+    BYTE* c = FindCode(cl,
+        "\xFF\x75\x08\xE8????\x8B\xF0\x83\xC4\x20\x85\xF6\x75\x09\xC7\x45\x98\x00\x00\x80\x3F\xEB\x47\x6A\xFF\x6A\x00\x8D\x85"
+        "\x6C\xFF\xFF\xFF\x50\x56\xFF\x75\xF4\x8D\x45\xD8\xFF\x75\xF0\xFF\x75\xF8\x50\x8D\x45\xE4\x50\xE8????\x83\xC4\x24\x84"
+        "\xC0\x74\x1E\x6A\x00\x6A\x01\xFF\x75\xF8\x8D\x45\xCC\x50\x8D\x85\x6C\xFF\xFF\xFF\x50\x8D\x45\xE4\x50\xE8????\x83\xC4"
+        "\x18\x0F\xBF\x4D\xFC\x8D\x45\xE4\x51\x50\x8D\x85\x6C\xFF\xFF\xFF\x50\x56\xE8????\x8B\x0D????",
+        "xxxx????xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxx"
+        "xxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxx????xx????", &hits);
+    if (hits != 1 || !c) { Log("Punch effects: code not recognised (%d), skipped", hits); return; }
+    BYTE* call[3] = { c + 0x3, c + 0x59, c + 0x72 }; void* hook[3] = { (void*)HookImpactParse, (void*)HookImpactFx, (void*)HookImpactSound }; BYTE* to[3];
+    for (int i = 0; i < 3; i++) { to[i] = call[i] + 5 + *(int*)(call[i] + 1); if (!Inside(cl, to[i])) { Log("Punch effects: code not recognised, skipped"); return; } }
+    if (!VirtualProtect(c, 0x7D, PAGE_EXECUTE_READWRITE, &old)) return;
+    g_impactParse = (ImpactParseFn)to[0]; g_impactFx = (ImpactFxFn)to[1]; g_impactSound = (ImpactSoundFn)to[2];
+    for (int i = 0; i < 3; i++) *(int*)(call[i] + 1) = (int)((BYTE*)hook[i] - (call[i] + 5));
+    VirtualProtect(c, 0x7D, old, &old); FlushInstructionCache(GetCurrentProcess(), nullptr, 0); PinSelf();
+    Log("Punch effects: OFF, punch sound only");
+}
+
+// ---------------------------------------------------------------- left hand on long guns
+// The run, walk and aim animations for long guns pull the left hand to the gun's "attach_forestock"
+// point and add a correction stored in the animation. That correction is wrong in the game's files:
+// it contains the distance the character walked (up to 200 units), so whenever two animations are
+// blended, for example when changing direction, the hand is thrown off the gun. The animations hold
+// the gun correctly by themselves, so this pull is switched off for the left hand.
+struct IkTarget { int chain, type; const char* attachment; BYTE rest[0x50]; float weight; };
+static_assert(offsetof(IkTarget, weight) == 0x5C, "IkTarget");
+static void(__fastcall* g_ikSetPos)(IkTarget*, void*, const float*);
+
+static void __fastcall HookIkSetPos(IkTarget* t, void*, const float* pos) {
+    g_ikSetPos(t, nullptr, pos);
+    if (t->chain == 1 && t->type == 5 && t->attachment && !strcmp(t->attachment, "attach_forestock")) t->weight = 0;      // 1: lhand, 5: IK_ATTACHMENT
+}
+
+static void InstallHandFix() {
+    static bool done; HMODULE cl = GetModuleHandleA("client.dll"); int hits = 0; DWORD old;
+    if (done || !cl) return;
+    done = true;
+    // CalculateIKLocks, attachment found on a child: lea eax,[pos] / mov ecx,edi / push eax / call SetPos / lea eax,[angles] / mov ecx,edi / push eax / call SetAngles / mov cl,1
+    BYTE* c = FindCode(cl, "\x8D\x85\x38\xFF\xFF\xFF\x8B\xCF\x50\xE8????\x8D\x85\x7C\xFE\xFF\xFF\x8B\xCF\x50\xE8????\xB1\x01", "xxxxxxxxxx????xxxxxxxxxx????xx", &hits);
+    if (hits != 1 || !c) { Log("Left hand fix: code not recognised (%d), skipped", hits); return; }
+    c += 9; BYTE* f = c + 5 + *(int*)(c + 1);
+    if (!Inside(cl, f) || !VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old)) { Log("Left hand fix: code not recognised, skipped"); return; }
+    g_ikSetPos = (void(__fastcall*)(IkTarget*, void*, const float*))f;
+    *(int*)(c + 1) = (int)((BYTE*)HookIkSetPos - (c + 5)); VirtualProtect(c, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), nullptr, 0); PinSelf();
+    Log("Left hand fix: ON");
+}
+
 // ---------------------------------------------------------------- crash while loading
 // The baked lighting of props is read on a loader thread and copied into a vertex buffer. When that
 // buffer could not be locked, shaderapidx9 hands out a pointer to a small scratch area among its own
@@ -1153,6 +1321,118 @@ static void InstallHudFix() {
     Log("HUD size: ON");
 }
 
+// ---------------------------------------------------------------- fire extinguisher
+// The game's own sounds, connected where Server.dll forgot them or uses a wrong one:
+// - every hit: hits/bullet_metal_hit_* (in the files, but nothing uses them)
+// - leaking: "Extinguisher.Hit" is the low hum of the Segway -> the looping steam hiss
+// - explosion: the game loads "Extinguisher.Explosion" but never plays it -> a grenade's explosion, quieter
+static const char kExtHiss[] = "Ambient.Steam";
+static const char* const kExtHit[5] = { "hits/bullet_metal_hit_01.wav", "hits/bullet_metal_hit_02.wav", "hits/bullet_metal_hit_03.wav", "hits/bullet_metal_hit_04.wav", "hits/bullet_metal_hit_05.wav" };
+static const char* const kExtBoom[5] = { "weapons/grenade/grenade_expl_01.wav", "weapons/grenade/grenade_expl_02.wav", "weapons/grenade/grenade_expl_03.wav", "weapons/grenade/grenade_expl_04.wav", "weapons/grenade/grenade_expl_05.wav" };
+static const int kExtHitVolume = 60, kExtBoomVolume = 80; static void* g_engineSound;     // volumes in percent; IEngineSoundServer003
+struct PlayerFilter {                                                         // IRecipientFilter: the only player
+    virtual ~PlayerFilter() {}
+    virtual bool IsReliable() const { return false; }
+    virtual bool IsInitMessage() const { return false; }
+    virtual int GetRecipientCount() const { return 1; }
+    virtual int GetRecipientIndex(int) const { return 1; }
+};
+typedef void(__fastcall* EngineSoundFn)(void*, void*, PlayerFilter*, int ent, int channel, const char*, float volume, int level, int flags, int pitch, const float* origin, const float* dir, void* origins, bool update, float time, int speaker);
+typedef bool(__fastcall* EnginePrecacheFn)(void*, void*, const char*, bool preload, bool ui);
+static void PlayAt(const char* const (&waves)[5], const float* origin, int percent, int level) {
+    static int last = -1; int i = rand() % 5; if (i == last) i = (i + 1) % 5; last = i;      // not the same one twice in a row
+    PlayerFilter f; int none[5] = {};                                         // an empty CUtlVector
+    ((EngineSoundFn)(*(void***)g_engineSound)[4])(g_engineSound, nullptr, &f, 0, 0, waves[i], percent / 100.0f, level, 0, 100, origin, nullptr, none, true, 0.0f, -1);
+}
+typedef void*(__cdecl* ParticleFn)(int, const char*, float*, void*, float);
+typedef void(__cdecl* PrecacheSoundFn)(const char*);
+typedef void*(__cdecl* SoundCreateFn)(const char*, void*);
+typedef void(__fastcall* TraceAttackFn)(void*, void*, void*, void*, void*);
+static ParticleFn g_extEffect; static PrecacheSoundFn g_extPrecache; static SoundCreateFn g_extCreate; static TraceAttackFn g_extAttack;
+static int g_extHealth, g_extStart, g_extPatch;                    // members of the entity
+
+// The explosion fills a whole room (smoke puffs up to 360 units wide). Quarter the size and the speed of its three
+// particle systems in Client.dll's memory. Pass 0 looks for the original sizes; if they are gone, it has been done already.
+static void ShrinkExplosion() {
+    static const struct { const char* name; float v[4][2]; } fx[] = {                 // start/end size, slowest/fastest, upward speeds
+        { "Extinguisher_Explosion_Fx", { { 10, 30 }, { 800, 1900 } } },
+        { "Extinguisher_Explosion_Smoke", { { 10, 60 }, { 800, 900 }, { 0, 400 }, { 0, 1200 } } },
+        { "Extinguisher_Explosion_Drops", { { 2, 10 }, { 120, 1620 } } } };
+    int changed = 0;
+    __try {
+        for (auto& f : fx) {
+            BYTE* def = FindParticle(f.name); if (!def) continue;
+            bool original = false;
+            for (int pass = 0; pass < 2 && (!pass || original); ++pass) for (int o = 0x200; o < 0x2B0; o += 4) {                                  // its lists of operators: { items, allocated, grow, count, items }
+                BYTE** items = *(BYTE***)(def + o); int count = *(int*)(def + o + 12);
+                if (!items || ((UINT_PTR)items & 3) || (void*)items != *(void**)(def + o + 16) || count < 1 || count > 32 || *(int*)(def + o + 4) < count) continue;
+                for (int i = 0; i < count; ++i) {
+                    if (!items[i] || ((UINT_PTR)items[i] & 3) || !Inside(GetModuleHandleA("client.dll"), *(void**)items[i])) continue;
+                    for (int k = 0x20; k < 0x80; k += 4) {
+                        float* v = (float*)(items[i] + k);
+                        if (!pass) { original |= v[0] == f.v[0][0] && v[1] == f.v[0][1]; continue; }
+                        for (auto& w : f.v) if (w[1] && v[0] == w[0] && v[1] == w[1]) { v[0] *= .25f; v[1] *= .25f; ++changed; k += 4; break; }
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { Log("Extinguisher effect: unexpected data"); }
+    if (changed) Log("Extinguisher effect: explosion at a quarter of its size (%d values)", changed);
+}
+
+static void* __cdecl HookExtExplode(int a, const char* effect, float* origin, void* angles, float radius) {
+    ShrinkExplosion();
+    void* ret = g_extEffect(a, effect, origin, angles, radius);
+    PlayAt(kExtBoom, origin, kExtBoomVolume, 140);      // 140: like a grenade, the volume hardly drops with the distance
+    return ret;
+}
+
+static void __cdecl HookExtPrecache(const char* name) {
+    g_extPrecache(name); g_extPrecache(kExtHiss);
+    auto pre = (EnginePrecacheFn)(*(void***)g_engineSound)[0];
+    for (int i = 0; i < 5; ++i) { pre(g_engineSound, nullptr, kExtHit[i], true, false); pre(g_engineSound, nullptr, kExtBoom[i], true, false); }
+}
+
+static void __fastcall HookExtAttack(void* self, void*, void* info, void* dir, void* trace) {
+    BYTE* e = (BYTE*)self; static DWORD last;
+    // First hit: the game is about to start the leak sound. Create it here and not at spawn, so it also works in old saves.
+    if (trace && *(int*)(e + g_extHealth) && *(float*)(e + g_extStart) < 0)
+        if (void* hiss = g_extCreate(kExtHiss, self)) *(void**)(e + g_extPatch) = hiss;
+    g_extAttack(self, nullptr, info, dir, trace);
+    DWORD now = GetTickCount(); if (!trace || now - last < 30) return;            // the pellets of one shotgun shell
+    last = now; PlayAt(kExtHit, (float*)((BYTE*)trace + 12), kExtHitVolume, 90);      // trace_t::endpos
+}
+
+static void InstallExtinguisherFix() {
+    static bool done; HMODULE sv = GetModuleHandleA("server.dll"); DWORD old;
+    if (done || !sv || !g_engineSound) return;
+    done = true;
+    BYTE* b = (BYTE*)sv; auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew); auto sec = IMAGE_FIRST_SECTION(nt);
+    auto text = [&](BYTE* p, const char* want) { const char* t = *(const char**)p; return Inside(sv, t) && !strcmp(t, want); };
+    auto target = [](BYTE* call) { return call + 5 + *(int*)(call + 1); };
+    BYTE *boom = nullptr, *pre = nullptr, *create = nullptr, *attack = nullptr, **slot = nullptr; int n[5] = {};
+    for (BYTE *p = b + sec->VirtualAddress, *e = p + sec->Misc.VirtualSize - 64; p < e; ++p) {
+        if (p[0] == 0x57 && p[1] == 0x51 && !memcmp(p + 2, "\xC7\x04\x24", 3) && p[9] == 0x8D && p[10] == 0xBE && p[15] == 0x68 && p[20] == 0x57 && p[21] == 0x68
+            && p[26] == 0x6A && p[27] == 0 && p[28] == 0xE8 && text(p + 22, "Extinguisher_Explosion_Fx")) { boom = p; ++n[0]; }
+        if (p[0] == 0x68 && p[5] == 0xE8 && !memcmp(p + 10, "\x83\xC4\x14\xC3", 4) && text(p + 1, "Extinguisher.Explosion")) { pre = p + 5; ++n[1]; }
+        if (p[0] == 0x56 && p[1] == 0x68 && p[6] == 0xE8 && p[11] == 0x8D && p[12] == 0xBE && p[17] == 0x89 && p[18] == 0x86 && text(p + 2, "Extinguisher.Hit")) { create = p; ++n[2]; }
+        if (!memcmp(p, "\x55\x8B\xEC\x83\xEC\x18\x56\x57\x8B\x7D\x10\x8B\xF1\x57\xFF\x75\x0C\xFF\x75\x08\xE8", 21) && p[25] == 0x83 && p[26] == 0xBE && p[31] == 0
+            && !memcmp(p + 38, "\x0F\x57\xC0\x0F\x2F\x86", 6)) { attack = p; ++n[3]; }
+    }
+    for (int i = 1; attack && i < nt->FileHeader.NumberOfSections; ++i)              // its only entry in the class's function table
+        if (!memcmp(sec[i].Name, ".rdata", 6))
+            for (BYTE *p = b + sec[i].VirtualAddress, *e = p + sec[i].Misc.VirtualSize - 4; p < e; p += 4)
+                if (*(BYTE**)p == attack) { slot = (BYTE**)p; ++n[4]; }
+    for (int k : n) if (k != 1) { Log("Extinguisher sounds: code not recognised (%d %d %d %d %d), skipped", n[0], n[1], n[2], n[3], n[4]); return; }
+    g_extEffect = (ParticleFn)target(boom + 28); g_extPrecache = (PrecacheSoundFn)target(pre);
+    g_extCreate = (SoundCreateFn)target(create + 6); g_extAttack = (TraceAttackFn)attack;
+    g_extPatch = *(int*)(create + 19); g_extHealth = *(int*)(attack + 27); g_extStart = *(int*)(attack + 44);
+    auto write = [&](void* at, int v) { if (VirtualProtect(at, 4, PAGE_EXECUTE_READWRITE, &old)) { *(int*)at = v; VirtualProtect(at, 4, old, &old); FlushInstructionCache(GetCurrentProcess(), at, 4); } };
+    PinSelf();
+    write(pre + 1, (int)((BYTE*)HookExtPrecache - (pre + 5))); write(boom + 29, (int)((BYTE*)HookExtExplode - (boom + 33))); write(slot, (int)HookExtAttack);
+    Log("Extinguisher sounds: ON");
+}
+
 // ---------------------------------------------------------------- engine plugin (ISERVERPLUGINCALLBACKS002)
 class Plugin {
     bool m_off = false;
@@ -1187,11 +1467,16 @@ public:
         if (GetEnvironmentVariableA("FRANKPATCH_NOCOAT", e, 4)) g_optCoat = false;
         { char cr[8]; if (GetEnvironmentVariableA("FRANKPATCH_COATR", cr, 8)) g_coatRadius = (int)strtol(cr, nullptr, 10); }
         if (g_optCoat) InstallCoatFix();
+        if (!GetEnvironmentVariableA("FRANKPATCH_NOHAND", e, 4)) InstallHandFix();
+        if (!GetEnvironmentVariableA("FRANKPATCH_NOPUNCH", e, 4)) InstallPunchFix();
         g_optLoad = GetPrivateProfileIntA("frankpatch", "LoadFix", 1, ini) != 0 && !GetEnvironmentVariableA("FRANKPATCH_NOLOADFIX", e, 4);
         if (g_optLoad) InstallLoadFix();
         g_optHud = GetPrivateProfileIntA("frankpatch", "HudScaleFix", 1, ini) != 0 && !GetEnvironmentVariableA("FRANKPATCH_NOHUD", e, 4);
         g_hudPercent = GetPrivateProfileIntA("frankpatch", "HudScale", 100, ini); if (g_hudPercent < 50 || g_hudPercent > 300) g_hudPercent = 100;
         if (g_optHud) InstallHudFix();
+        g_optExt = !GetEnvironmentVariableA("FRANKPATCH_NOEXT", e, 4);
+        g_engineSound = engineFactory ? engineFactory("IEngineSoundServer003", nullptr) : nullptr;
+        if (g_optExt) InstallExtinguisherFix();
         g_optVideoLock = GetPrivateProfileIntA("frankpatch", "VideoLockFps", 1, ini) != 0;
         InstallFpsFixes();
         g_engineServer = engineFactory ? engineFactory("VEngineServer021", nullptr) : nullptr;
@@ -1208,11 +1493,13 @@ public:
     virtual void Pause() {}
     virtual void UnPause() {}
     virtual const char* GetPluginDescription() { return "FrankPatch"; }
-    virtual void LevelInit(const char* map) { if (g_optExit) InstallVideoFix(); InstallFpsFixes(); Log("Map: %s", map ? map : "?"); PrepareShadows(map); }
+    virtual void LevelInit(const char* map) { if (g_optExit) InstallVideoFix(); InstallFpsFixes(); Log("Map: %s", map ? map : "?"); PrepareShadows(map); if (g_optExt) InstallExtinguisherFix(); }
     virtual void ServerActivate(void*, int, int) {}
     virtual void GameFrame(bool) {
         RunShadows(g_engineServer);
         if (g_optHud) RunHud();
+        static DWORD fxNext; static bool fx = !GetEnvironmentVariableA("FRANKPATCH_NOSCALE", nullptr, 0);
+        if (fx && GetTickCount() - fxNext > 1000) { fxNext = GetTickCount(); ShrinkImpacts(); }
         if (g_optBorderless) RemoveFrame();
         static int n, step; static DWORD next; static bool move = GetEnvironmentVariableA("FRANKPATCH_TESTMOVE", nullptr, 0) != 0;
         if (move && !g_testCmd[0] && g_engineServer && GetTickCount() >= next) {      // tests: walk and turn around
