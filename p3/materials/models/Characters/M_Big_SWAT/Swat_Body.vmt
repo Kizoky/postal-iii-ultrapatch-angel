@@ -1,0 +1,11 @@
+"VertexlitGeneric"
+{
+	"$basetexture" "models/Characters/M_Big_SWAT/Swat_Body"
+	"$bumpmap" "models/Characters/M_Big_SWAT/Swat_Body_normal"
+
+	"$phong" "1"
+	"$phongboost" "2"
+	"$phongexponent" "10"
+	"$phongtint" "[.85 .85 1]"
+	"$phongfresnelranges" "[.25 .6 3]"
+}
