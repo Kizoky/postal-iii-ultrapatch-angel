@@ -1,6 +1,11 @@
 Changelogs between hotfixes will appear here
 CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 
+## v1.3.0 (v0.7)
+
+-
+
+
 ## v1.3.0 (v0.6)
 
 - Updated one-handled FPS anims
@@ -47,7 +52,6 @@ CHANGELOG_ANGEL_v1.3.0.txt will also get extended
 - Fixed NPCs climbing using the wrong orientation (This makes Motorhead climb ladders working with ""NextBot"" AI enabled)
 - Fixed a crash inside ImGui when quitting from the main menu (reported by FrankHUN88453)
 - Fixed a crash inside cutscene (video playback) while it was playing (reported by FrankHUN88453)
-- Video playback is now capped at 30FPS (or more if it supports it) (reported by FrankHUN88453)
 - Fixed `LoadLevelDialog` spam lookup for the custom loading screen (reported by FrankHUN88453)
 - HUD is now scaled properly on 1440p or higher (reported by FrankHUN88453)
 - Fixed achievements randomly disappearing, could be reproduced randomly when launching the game repeatedly
