@@ -590,16 +590,22 @@ behavior
 				{
 					actions
 					{
-						FreeMovement false
-						SetAttr "pushed 1"
+						// I'm sorry, what? Why would you do this?
+						//FreeMovement false
+						//SetAttr "pushed 1"
 					}
 				}
 				pt_hited
 				{
 					actions
 					{
-						ExecutePattern .xpt_OnPushStart
-						Wait 5
+						//ExecutePattern .xpt_OnPushStart
+						//Wait 5
+						IfAttr "Object:caller != Object:player Block begin"
+							TargetCaller 1
+							Relationship target,enemy
+						Block end
+						
 						Pattern pt_OnPushEnd
 					}
 				}
@@ -607,10 +613,16 @@ behavior
 				{
 					actions
 					{
-						ExecutePattern .xpt_OnPushStart
+						//ExecutePattern .xpt_OnPushStart
 						//Sequence seq.a_heavy_CHEST_left,seq.a_heavy_CHEST_right
 						//Wait 0.3:0.5
-						//Pattern .pt_OnPushEnd
+						IfAttr "Object:caller != Object:player Block begin"
+							TargetCaller 1
+							Relationship target,enemy
+						Block end
+						
+						
+						Pattern pt_OnPushEnd
 						
 					}
 				}
