@@ -5,6 +5,7 @@
 // hub_grass would've appeared in Hub1 but was removed before release
 // Several areas of the decompiled maps themselves need touched up with "paint alpha" in the displacement tool. Namely areas like the skybox in the Zealot Farm maps but some other ares like the city_aut_grass in the park of hub1 also need touching up to match.
 // This recreation isn't perfect but its vastly better than having nothing. Desert_grass_bg (used in the zealot farm skybox) could still use more fine tuning but the rest aren't too far off.
+// Additional commented lines added by Kizoky are for detailsprite shape and sway. Uncomment them if you want to enable this for your mod.
 
 detail
 {
@@ -21,11 +22,11 @@ detail
 				spriterandomscale	"0"
 				detailorientation	"2"
 				amount	"0.525"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 			Model1
 			{
@@ -34,11 +35,11 @@ detail
 				spriterandomscale	"0.05"
 				detailorientation	"2"
 				amount	"0.01"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 			Model1
 			{
@@ -47,11 +48,11 @@ detail
 				spriterandomscale	"0"
 				detailorientation	"2"
 				amount	"0.45"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 		}
 		Group1
@@ -72,11 +73,11 @@ detail
 				spriterandomscale	"0.05"
 				detailorientation	"2"
 				amount	"3"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 		}
 		Group1
@@ -97,11 +98,11 @@ detail
 				spriterandomscale	"0.5"
 				detailorientation	"2"
 				amount	"3"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 			Model1
 			{
@@ -110,11 +111,11 @@ detail
 				spriterandomscale	"0.5"
 				detailorientation	"2"
 				amount	"1"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 			Model1
 			{
@@ -123,11 +124,11 @@ detail
 				spriterandomscale	"0.3"
 				detailorientation	"2"
 				amount	"2"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 		}
 		Group1
@@ -148,11 +149,11 @@ detail
 				spriterandomscale	"0"
 				detailorientation	"2"
 				amount	"1"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 			Model1
 			{
@@ -161,11 +162,11 @@ detail
 				spriterandomscale	"0"
 				detailorientation	"2"
 				amount	"1.5"
-				"sprite_shape"      "tri"
-				"detailOrientation" "0"
-				"shape_angle"       "20"
-				"shape_size"        "0.1"
-				"sway"              "0.4"
+//				"sprite_shape"      "tri"
+//				"detailOrientation" "0"
+//				"shape_angle"       "20"
+//				"shape_size"        "0.1"
+//				"sway"              "0.4"
 			}
 		}
 		Group1
